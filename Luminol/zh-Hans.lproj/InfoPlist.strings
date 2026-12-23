@@ -1,6 +1,6 @@
 "NSBluetoothAlwaysUsageDescription" = "Luminol 通过低功耗蓝牙连接你的 LUMIX DC-S5，用于在锁屏及后台状态下自动同步 GPS 坐标与相机时间。";
 "NSLocationAlwaysAndWhenInUseUsageDescription" = "Luminol 仅在连接相机期间读取 GPS 位置，让手机锁屏时拍摄的照片也能写入准确的 EXIF 经纬度；断开后立即停止定位。";
 "NSLocationWhenInUseUsageDescription" = "Luminol 使用你的 GPS 位置为已连接的 LUMIX DC-S5 照片写入地理位置信息。";
-"NSLocalNetworkUsageDescription" = "Luminol 通过局域网 Wi-Fi（TCP 与高速 BUDP）连接你的 LUMIX DC-S5，以预览和下载相机内的照片。";
+"NSLocalNetworkUsageDescription" = "Luminol 通过局域网 Wi-Fi 连接你的 LUMIX DC-S5，以快速浏览和下载相机内的照片。";
 "NSPhotoLibraryAddUsageDescription" = "Luminol 将下载的相机原图（JPEG / RAW / 视频）保存到你的 iPhone 系统相册。";
 "NSPhotoLibraryUsageDescription" = "Luminol 将下载的相机照片保存到系统相册，并自动归类到「Luminol」专属相簿中。";

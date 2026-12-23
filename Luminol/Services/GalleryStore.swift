@@ -777,16 +777,15 @@ final class GalleryStore: ObservableObject {
             }
 
             if savedCount > 0 {
-                let speedStr = String(format: "%.1f MB/s", lastSpeedMBps)
                 if savedIntoAlbum {
                     showBanner(lang.t(
-                        "Saved \(savedCount) item(s) to \"\(Self.photosAlbumTitle)\" album (\(speedStr))",
-                        "已保存 \(savedCount) 张到「\(Self.photosAlbumTitle)」相簿 (\(speedStr))"
+                        "Saved \(savedCount) item(s) to \"\(Self.photosAlbumTitle)\" album",
+                        "已保存 \(savedCount) 张到「\(Self.photosAlbumTitle)」相簿"
                     ))
                 } else {
                     showBanner(lang.t(
-                        "Saved \(savedCount) item(s) to Photos (\(speedStr))",
-                        "已保存 \(savedCount) 张到系统相册 (\(speedStr))"
+                        "Saved \(savedCount) item(s) to Photos",
+                        "已保存 \(savedCount) 张到系统相册"
                     ))
                 }
             }

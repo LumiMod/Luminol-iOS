@@ -82,10 +82,10 @@ enum BUDPError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .socketCreateFailed(let e): return "UDP socket error (\(e))"
-        case .invalidAddress(let h):     return "Invalid IPv4 address: \(h)"
-        case .cancelled:                 return "Transfer cancelled"
-        case .timeout(let r, let t):     return "BUDP timeout (\(r)/\(t) bytes)"
+        case .socketCreateFailed:    return "Network connection error"
+        case .invalidAddress:        return "Invalid camera address"
+        case .cancelled:             return "Transfer cancelled"
+        case .timeout:               return "Transfer timed out, please try again"
         }
     }
 }

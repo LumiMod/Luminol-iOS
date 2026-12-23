@@ -158,8 +158,10 @@ struct PhotoInspectorSheet: View {
                                     userOverrodeDatum = true
                                     useChinaGCJ02.toggle()
                                 } label: {
-                                    Text(useChinaGCJ02 ? "GCJ-02" : "WGS-84")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    Text(useChinaGCJ02
+                                         ? lang.t("Map Calibrated", "地图已校准")
+                                         : lang.t("Raw Position", "原始位置"))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 6)
                                         .background(.ultraThinMaterial)
@@ -185,7 +187,7 @@ struct PhotoInspectorSheet: View {
                     }
 
                     if let dec = metadata?.decimalCoordinatesText {
-                        LabeledContent(lang.t("Coordinates (WGS-84)", "经纬度 (WGS-84)")) {
+                        LabeledContent(lang.t("Coordinates", "经纬度")) {
                             Text(dec)
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -193,7 +195,7 @@ struct PhotoInspectorSheet: View {
                     }
 
                     if let dms = metadata?.dmsCoordinatesText {
-                        LabeledContent("DMS") {
+                        LabeledContent(lang.t("Deg / Min / Sec", "度分秒")) {
                             Text(dms)
                                 .font(.system(.caption2, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -246,8 +248,8 @@ struct PhotoInspectorSheet: View {
                         Text(lang.t("No GPS Coordinates", "无位置信息"))
                             .font(.subheadline.weight(.medium))
                         Text(lang.t(
-                            "Enable Luminol BLE GPS Sync while shooting to record location directly in EXIF.",
-                            "拍摄时开启「同步」页的蓝牙 GPS 同步，即可自动将经纬度写入 JPEG/RAW EXIF。"
+                            "Turn on Location Sync in the Sync tab while shooting to automatically record photo locations.",
+                            "拍摄时在「同步」页开启位置同步，即可自动记录照片的拍摄地点。"
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -310,7 +312,7 @@ struct PhotoInspectorSheet: View {
                 LabeledContent(lang.t("Flash", "闪光灯"), value: fl)
             }
             if let cs = metadata?.colorSpace {
-                LabeledContent(lang.t("Color Space", "色彩空间"), value: cs == 1 ? "sRGB" : "Adobe RGB / Uncal.")
+                LabeledContent(lang.t("Color Space", "色彩空间"), value: cs == 1 ? "sRGB" : lang.t("Adobe RGB", "Adobe RGB / 未校准"))
             }
         }
     }

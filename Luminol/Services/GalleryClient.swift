@@ -13,12 +13,16 @@ enum GalleryClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConnected:            return "Not connected to camera"
-        case .connectFailed(let msg):  return "Connect failed: \(msg)"
-        case .socketIO(let e):         return "Network I/O error (\(e))"
-        case .protocolError(let msg):  return "Protocol error: \(msg)"
-        case .serverStatus(let st):    return "Camera returned status \(st)"
+        case .connectFailed:           return "Unable to connect to camera"
+        case .socketIO:                return "Network connection interrupted"
+        case .protocolError:           return "Unexpected response from camera"
+        case .serverStatus(let st):
+            if st == GalleryProtocol.Status.busy.rawValue {
+                return "Camera is busy, please try again"
+            }
+            return "Camera could not complete the request"
         case .cancelled:               return "Transfer cancelled"
-        case .timeout:                 return "Request timed out"
+        case .timeout:                 return "Connection timed out"
         }
     }
 }

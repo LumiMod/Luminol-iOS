@@ -208,11 +208,6 @@ struct PhotoViewerView: View {
                     Text("\(Int(store.streamingProgress * 100))%")
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .foregroundStyle(.white)
-                    if store.lastSpeedMBps > 0.1 {
-                        Text(String(format: "%.1f MB/s", store.lastSpeedMBps))
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.green)
-                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -357,8 +352,8 @@ struct PhotoViewerView: View {
             ProgressView(value: dl.fraction)
                 .frame(width: 110)
                 .tint(.green)
-            Text(String(format: "%d%% · %.1f MB/s", Int(dl.fraction * 100), dl.speedMBps))
-                .font(.system(.caption2, design: .monospaced))
+            Text(lang.t("Saving \(Int(dl.fraction * 100))%", "保存中 \(Int(dl.fraction * 100))%"))
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(.white)
             Button {
                 store.cancelDownload()
