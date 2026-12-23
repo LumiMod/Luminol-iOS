@@ -4,13 +4,14 @@ import UIKit
 import Photos
 
 /// Main-actor state store driving the Luminol iOS Gallery tab, streaming photo viewer,
-/// coalesced BUDP batch thumbnail engine, neighbor prefetcher, and Photos library downloads.
+/// coalesced BUDP batch thumbnail engine, memory-bounded LRU caches, and Photos library downloads.
 @MainActor
 final class GalleryStore: ObservableObject {
     static let shared = GalleryStore()
 
     private static let kLastHost = "luminol.gallery.lastHost"
     private static let kPreferHighSpeed = "luminol.gallery.preferHighSpeed"
+    private static let maxInMemoryThumbnails = 180
 
     // MARK: - Published State
 
@@ -24,16 +25,15 @@ final class GalleryStore: ObservableObject {
     }
 
     @Published var slotFilter: GallerySlotFilter = .all
-    @Published var mediaFilter: GalleryMediaFilter = .all
     @Published private(set) var items: [CameraPhotoItem] = []
     @Published private(set) var isLoadingList = false
 
-    // Thumbnail & EXIF maps keyed by objID for snappy SwiftUI updates
+    // Bounded in-memory thumbnail & preview maps (never grow unbounded on 1,000+ photo cards!)
     @Published private(set) var thumbnails: [UInt32: UIImage] = [:]
     @Published private(set) var metadataByID: [UInt32: PhotoExifMetadata] = [:]
-
-    // Active full-screen viewer streaming preview state
     @Published private(set) var previewImages: [UInt32: UIImage] = [:]
+
+    // Active full-screen viewer streaming state
     @Published private(set) var streamingObjID: UInt32? = nil
     @Published private(set) var streamingProgress: Double = 0
     @Published private(set) var lastSpeedMBps: Double = 0
@@ -46,6 +46,10 @@ final class GalleryStore: ObservableObject {
 
     private let client = GalleryClient()
     private let cache = GalleryImageCache.shared
+    private let decodeQueue = DispatchQueue(label: "com.lumimod.luminol.gallery.decode", qos: .userInitiated)
+
+    // LRU order tracking for bounded `thumbnails` dictionary
+    private var thumbLRUOrder: [UInt32] = []
 
     // Coalesced batch-thumbnail queue
     private var pendingThumbIDs: [UInt32] = []
@@ -53,11 +57,12 @@ final class GalleryStore: ObservableObject {
     private var thumbFlushTask: Task<Void, Never>?
     private var isFetchingThumbBatch = false
 
-    // Active viewer stream & predictive neighbor prefetch
+    // Active viewer stream & discovery loop
     private var activePreviewTask: Task<Void, Never>?
-    private var prefetchTask: Task<Void, Never>?
     private var activeViewerObjID: UInt32?
+    private var viewerGeneration: UInt64 = 0
     private var autoDiscoveryTask: Task<Void, Never>?
+    private var memWarnObserver: NSObjectProtocol?
 
     private init() {
         self.manualHost = UserDefaults.standard.string(forKey: Self.kLastHost) ?? GalleryProtocol.defaultAPHost
@@ -67,25 +72,70 @@ final class GalleryStore: ObservableObject {
             self.preferHighSpeed = true
         }
         refreshCacheSize()
+
+        memWarnObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        cache.purgeMemoryCaches()
+        if let cur = activeViewerObjID {
+            let keep = previewImages[cur]
+            previewImages.removeAll(keepingCapacity: false)
+            if let keep { previewImages[cur] = keep }
+        } else {
+            previewImages.removeAll(keepingCapacity: false)
+        }
+        if thumbnails.count > 48 {
+            let keepIDs = Set(thumbLRUOrder.suffix(48))
+            thumbnails = thumbnails.filter { keepIDs.contains($0.key) }
+            thumbLRUOrder = thumbLRUOrder.filter { keepIDs.contains($0) }
+        }
+    }
+
+    private func putThumbnail(_ img: UIImage, for objID: UInt32) {
+        thumbnails[objID] = img
+        if let existing = thumbLRUOrder.firstIndex(of: objID) {
+            thumbLRUOrder.remove(at: existing)
+        }
+        thumbLRUOrder.append(objID)
+        while thumbLRUOrder.count > Self.maxInMemoryThumbnails {
+            let oldest = thumbLRUOrder.removeFirst()
+            thumbnails.removeValue(forKey: oldest)
+        }
+    }
+
+    private func prunePreviews(keeping keepIDs: Set<UInt32>) {
+        guard previewImages.count > keepIDs.count else { return }
+        for k in Array(previewImages.keys) where !keepIDs.contains(k) {
+            previewImages.removeValue(forKey: k)
+        }
     }
 
     // MARK: - Filtered Catalog
 
+    var hasBothSlots: Bool {
+        var hasSD1 = false
+        var hasSD2 = false
+        for it in items {
+            if it.slotIndex == 0 { hasSD1 = true } else { hasSD2 = true }
+            if hasSD1 && hasSD2 { return true }
+        }
+        return false
+    }
+
     var filteredItems: [CameraPhotoItem] {
-        items.filter { item in
-            switch slotFilter {
-            case .all: break
-            case .sd1: if item.slotIndex != 0 { return false }
-            case .sd2: if item.slotIndex != 1 { return false }
-            }
-            switch mediaFilter {
-            case .all:       return true
-            case .photos:    return !item.mediaType.isVideo
-            case .rawOnly:   return item.mediaType.hasRAW
-            case .geotagged:
-                if item.knownHasGPS { return true }
-                return metadataByID[item.objID]?.hasGPS ?? false
-            }
+        switch slotFilter {
+        case .all: return items
+        case .sd1: return items.filter { $0.slotIndex == 0 }
+        case .sd2: return items.filter { $0.slotIndex == 1 }
         }
     }
 
@@ -152,11 +202,12 @@ final class GalleryStore: ObservableObject {
 
     func disconnect() {
         activePreviewTask?.cancel()
-        prefetchTask?.cancel()
         thumbFlushTask?.cancel()
         pendingThumbIDs.removeAll()
         pendingThumbSet.removeAll()
+        activeViewerObjID = nil
         streamingObjID = nil
+        previewImages.removeAll()
 
         Task {
             await client.disconnect()
@@ -188,22 +239,27 @@ final class GalleryStore: ObservableObject {
         do {
             let fetched = try await client.listItems(slot: .all, forceRescan: forceRescan)
             self.items = fetched
-            // Warm L1/L2 cached thumbnails & metadata off-main so scrolling stays 60fps
-            let sample = Array(fetched.prefix(80))
+            if !hasBothSlots { slotFilter = .all }
+            // Warm first viewport of cached thumbs & metadata off-main
+            let sample = Array(fetched.prefix(36))
             Task.detached(priority: .userInitiated) {
-                var warmThumbs: [UInt32: UIImage] = [:]
+                var warmThumbs: [(UInt32, UIImage)] = []
                 var warmMeta: [UInt32: PhotoExifMetadata] = [:]
                 for it in sample {
                     if let img = GalleryImageCache.shared.thumbnail(for: it.cacheKey) {
-                        warmThumbs[it.objID] = img
+                        warmThumbs.append((it.objID, img))
                     }
                     if let m = GalleryImageCache.shared.metadata(for: it.cacheKey) {
                         warmMeta[it.objID] = m
                     }
                 }
                 await MainActor.run {
-                    for (k, v) in warmThumbs where self.thumbnails[k] == nil { self.thumbnails[k] = v }
-                    for (k, v) in warmMeta where self.metadataByID[k] == nil { self.metadataByID[k] = v }
+                    for (oid, img) in warmThumbs where self.thumbnails[oid] == nil {
+                        self.putThumbnail(img, for: oid)
+                    }
+                    for (k, v) in warmMeta where self.metadataByID[k] == nil {
+                        self.metadataByID[k] = v
+                    }
                 }
             }
             refreshCacheSize()
@@ -216,9 +272,8 @@ final class GalleryStore: ObservableObject {
 
     func requestThumbnailIfNeeded(for item: CameraPhotoItem) {
         if thumbnails[item.objID] != nil { return }
-        // Fast synchronous L1 RAM hit (0 ms)
         if let mem = cache.memoryThumbnail(for: item.cacheKey) {
-            thumbnails[item.objID] = mem
+            putThumbnail(mem, for: item.objID)
             return
         }
         let oid = item.objID
@@ -226,11 +281,10 @@ final class GalleryStore: ObservableObject {
         guard !pendingThumbSet.contains(oid) else { return }
         pendingThumbSet.insert(oid)
 
-        // Check L2 disk cache off-main; only enqueue network BUDP batch on disk miss
         Task.detached(priority: .userInitiated) {
             if let disk = GalleryImageCache.shared.thumbnail(for: key) {
                 await MainActor.run {
-                    self.thumbnails[oid] = disk
+                    self.putThumbnail(disk, for: oid)
                     self.pendingThumbSet.remove(oid)
                 }
                 return
@@ -258,9 +312,9 @@ final class GalleryStore: ObservableObject {
         defer { isFetchingThumbBatch = false }
 
         while !pendingThumbIDs.isEmpty && client.isConnected {
-            // Pause grid thumb bursts while user is actively streaming a full-screen preview
-            if streamingObjID != nil || downloadTask != nil {
-                try? await Task.sleep(nanoseconds: 80_000_000)
+            // Completely yield the link while full-screen viewer or download is active!
+            if activeViewerObjID != nil || streamingObjID != nil || downloadTask != nil {
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 continue
             }
             let batchCount = min(GalleryProtocol.thumbBatchMax, pendingThumbIDs.count)
@@ -275,68 +329,139 @@ final class GalleryStore: ObservableObject {
                 for (oid, jpegData) in decoded {
                     guard let it = itemMap[oid] else { continue }
                     if let img = cache.storeThumbnail(data: jpegData, for: it.cacheKey) {
-                        thumbnails[oid] = img
+                        putThumbnail(img, for: oid)
                     }
                 }
                 refreshCacheSize()
             } catch {
-                // Retry next time cell appears; ignore busy/cancel races cleanly
+                // Re-queue failed IDs if viewer preempted the batch
+                if activeViewerObjID != nil {
+                    for id in batchIDs where thumbnails[id] == nil && !pendingThumbSet.contains(id) {
+                        pendingThumbSet.insert(id)
+                        pendingThumbIDs.append(id)
+                    }
+                }
                 break
             }
         }
     }
 
-    // MARK: - Streaming Full-Screen Preview + Predictive Swipe Prefetcher
+    // MARK: - Ordered Viewer Pipeline: (1) EXIF+GPS -> (2) Streaming Crisp Preview -> (3) Next Prefetch
 
     func openViewerItem(_ item: CameraPhotoItem, in list: [CameraPhotoItem]) {
+        viewerGeneration &+= 1
+        let gen = viewerGeneration
         activeViewerObjID = item.objID
         activePreviewTask?.cancel()
-        prefetchTask?.cancel()
 
-        // Abort any stale in-flight preview immediately (cancel-SACK releases BUDP in < 2 ms!)
-        if streamingObjID != nil && streamingObjID != item.objID {
+        // Immediately preempt any running grid thumbnail batch or previous photo preview!
+        if isFetchingThumbBatch || streamingObjID != nil {
             client.cancelActiveTransfer()
             streamingObjID = nil
         }
 
-        // Kick EXIF + GPS metadata fetch immediately
-        loadMetadata(for: item)
-
-        // Check L1/L2 preview cache first (0 ms!)
-        if let cached = cache.preview(for: item.cacheKey) {
-            previewImages[item.objID] = cached
-            streamingObjID = nil
-            streamingProgress = 1.0
-            scheduleNeighborPrefetch(around: item, in: list)
-            return
+        // Strict sliding-window memory cap: keep ONLY [prev, current, next] in RAM!
+        var keepIDs: Set<UInt32> = [item.objID]
+        var nextItem: CameraPhotoItem? = nil
+        if let idx = list.firstIndex(where: { $0.objID == item.objID }) {
+            if idx > 0 { keepIDs.insert(list[idx - 1].objID) }
+            if idx + 1 < list.count {
+                keepIDs.insert(list[idx + 1].objID)
+                nextItem = list[idx + 1]
+            }
         }
-
-        guard client.isConnected else { return }
-        streamingObjID = item.objID
-        streamingProgress = 0.02
+        prunePreviews(keeping: keepIDs)
 
         activePreviewTask = Task {
-            await streamPreviewInternal(for: item, isPrefetch: false)
-            if !Task.isCancelled && activeViewerObjID == item.objID {
-                scheduleNeighborPrefetch(around: item, in: list)
+            // Step 1: Sync EXIF + GPS FIRST (~25 ms over TCP) so parameters & map appear right away!
+            await loadMetadataOrdered(for: item)
+            guard !Task.isCancelled, viewerGeneration == gen else { return }
+
+            // Step 2: Check L1/L2 preview cache off-main before hitting BUDP
+            if previewImages[item.objID] == nil {
+                let key = item.cacheKey
+                let cachedImg: UIImage? = await Task.detached(priority: .userInitiated) {
+                    GalleryImageCache.shared.preview(for: key)
+                }.value
+                guard !Task.isCancelled, viewerGeneration == gen else { return }
+
+                if let cachedImg {
+                    previewImages[item.objID] = cachedImg
+                    streamingObjID = nil
+                    streamingProgress = 1.0
+                } else if client.isConnected {
+                    streamingObjID = item.objID
+                    streamingProgress = 0.02
+                    await streamPreviewInternal(for: item, generation: gen, isPrefetch: false)
+                }
+            }
+
+            // Step 3: Light single-neighbor prefetch (only next photo) if user stays on this image
+            guard !Task.isCancelled, viewerGeneration == gen, let nb = nextItem, client.isConnected else { return }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, viewerGeneration == gen, downloadTask == nil else { return }
+
+            await loadMetadataOrdered(for: nb)
+            guard !Task.isCancelled, viewerGeneration == gen else { return }
+
+            if previewImages[nb.objID] == nil {
+                let nbKey = nb.cacheKey
+                let cachedNb: UIImage? = await Task.detached(priority: .utility) {
+                    GalleryImageCache.shared.preview(for: nbKey)
+                }.value
+                guard !Task.isCancelled, viewerGeneration == gen else { return }
+                if let cachedNb {
+                    previewImages[nb.objID] = cachedNb
+                } else {
+                    await streamPreviewInternal(for: nb, generation: gen, isPrefetch: true)
+                }
             }
         }
     }
 
     func closeViewer() {
+        viewerGeneration &+= 1
         activeViewerObjID = nil
         activePreviewTask?.cancel()
-        prefetchTask?.cancel()
+        activePreviewTask = nil
         if streamingObjID != nil {
             client.cancelActiveTransfer()
             streamingObjID = nil
         }
+        // Release decoded full-screen preview bitmaps immediately when closing viewer
+        previewImages.removeAll(keepingCapacity: false)
+
+        // Resume any grid thumbnail batches that were preempted while viewing full-screen
+        if !pendingThumbIDs.isEmpty && client.isConnected && !isFetchingThumbBatch {
+            Task {
+                await self.flushPendingThumbnailBatches()
+            }
+        }
     }
 
-    private func streamPreviewInternal(for item: CameraPhotoItem, isPrefetch: Bool) async {
-        let decoder = StreamingImageDecoder(expectedTotal: max(128 * 1024, Int(item.primarySizeBytes)))
+    private func streamPreviewInternal(for item: CameraPhotoItem, generation gen: UInt64, isPrefetch: Bool) async {
         let key = item.cacheKey
         let oid = item.objID
+        let decoder = StreamingImageDecoder(maxPixelSize: 1800)
+
+        // Coalescing guard: if decodeQueue is still decoding an earlier chunk, drop intermediate frames
+        final class DecodeGate {
+            let lock = NSLock()
+            var busy = false
+            func tryEnter() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if busy { return false }
+                busy = true
+                return true
+            }
+            func leave() {
+                lock.lock()
+                busy = false
+                lock.unlock()
+            }
+        }
+        let decodeGate = DecodeGate()
 
         do {
             let (jpegData, speed) = try await client.streamAsset(
@@ -346,29 +471,49 @@ final class GalleryStore: ObservableObject {
                 onStreamUpdate: { [weak self] prefixData, received, total, speedMBps in
                     guard let self else { return }
                     let frac = total > 0 ? min(0.99, Double(received) / Double(total)) : 0
-                    let liveImg: UIImage? = prefixData.flatMap { decoder.update(contiguousData: $0, isFinal: false) }
                     Task { @MainActor in
-                        if !isPrefetch && self.activeViewerObjID == oid {
+                        if !isPrefetch && self.viewerGeneration == gen && self.activeViewerObjID == oid {
                             self.streamingProgress = frac
                             if speedMBps > 0 { self.lastSpeedMBps = speedMBps }
-                            if let liveImg { self.previewImages[oid] = liveImg }
+                        }
+                    }
+                    // Offload incremental JPEG decoding to background decodeQueue (NEVER block BUDP socket!)
+                    if !isPrefetch, let chunkSnapshot = prefixData, decodeGate.tryEnter() {
+                        self.decodeQueue.async {
+                            defer { decodeGate.leave() }
+                            let partialImg = decoder.update(contiguousData: chunkSnapshot, isFinal: false)
+                            if let partialImg {
+                                Task { @MainActor in
+                                    if self.viewerGeneration == gen && self.activeViewerObjID == oid && self.streamingObjID == oid {
+                                        self.previewImages[oid] = partialImg
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             )
 
+            guard viewerGeneration == gen else { return }
             if speed > 0 { lastSpeedMBps = speed }
-            let finalImg = decoder.update(contiguousData: jpegData, isFinal: true)
-                ?? cache.storePreview(data: jpegData, for: key)
-            _ = cache.storePreview(data: jpegData, for: key)
 
-            if let finalImg {
-                previewImages[oid] = finalImg
-                if thumbnails[oid] == nil { thumbnails[oid] = finalImg }
+            // Final crisp downsampled decode + EXIF/GPS enrichment off-main inside autoreleasepool
+            let (finalImg, imgExif): (UIImage?, PhotoExifMetadata?) = await withCheckedContinuation { cont in
+                decodeQueue.async {
+                    let img = GalleryImageCache.decodeImage(from: jpegData, maxPixel: 1800)
+                    let exif = GalleryImageCache.extractExifFromImageData(jpegData, objID: oid)
+                    GalleryImageCache.shared.storePreviewRawDataOnly(jpegData, decodedImage: img, for: key)
+                    cont.resume(returning: (img, exif))
+                }
             }
 
-            // Enrich EXIF + GPS directly from the received JPEG bytes via Apple ImageIO!
-            if let imgExif = GalleryImageCache.extractExifFromImageData(jpegData, objID: oid) {
+            guard viewerGeneration == gen else { return }
+            if let finalImg {
+                previewImages[oid] = finalImg
+                if thumbnails[oid] == nil { putThumbnail(finalImg, for: oid) }
+            }
+
+            if let imgExif {
                 let merged = metadataByID[oid]?.merged(with: imgExif) ?? imgExif
                 metadataByID[oid] = merged
                 cache.storeMetadata(merged, for: key)
@@ -380,59 +525,43 @@ final class GalleryStore: ObservableObject {
             }
             refreshCacheSize()
         } catch {
-            if !isPrefetch && activeViewerObjID == oid {
+            if !isPrefetch && viewerGeneration == gen && activeViewerObjID == oid {
                 streamingObjID = nil
-            }
-        }
-    }
-
-    private func scheduleNeighborPrefetch(around current: CameraPhotoItem, in list: [CameraPhotoItem]) {
-        guard client.isConnected, let idx = list.firstIndex(where: { $0.objID == current.objID }) else { return }
-        var neighbors: [CameraPhotoItem] = []
-        if idx + 1 < list.count { neighbors.append(list[idx + 1]) }
-        if idx - 1 >= 0         { neighbors.append(list[idx - 1]) }
-
-        prefetchTask = Task {
-            // Brief grace pause so UI stays completely fluid
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            for nb in neighbors {
-                if Task.isCancelled || activeViewerObjID != current.objID { return }
-                loadMetadata(for: nb)
-                if cache.preview(for: nb.cacheKey) != nil {
-                    if previewImages[nb.objID] == nil, let img = cache.preview(for: nb.cacheKey) {
-                        previewImages[nb.objID] = img
-                    }
-                    continue
+                if case GalleryClientError.cancelled = error {
+                    // Normal fast-swipe cancel
+                } else if case BUDPError.cancelled = error {
+                    // Normal fast-swipe cancel
+                } else {
+                    showBanner(error.localizedDescription)
                 }
-                if streamingObjID != nil || downloadTask != nil { return }
-                await streamPreviewInternal(for: nb, isPrefetch: true)
             }
         }
     }
 
     // MARK: - EXIF & GPS Metadata
 
-    func loadMetadata(for item: CameraPhotoItem) {
+    private func loadMetadataOrdered(for item: CameraPhotoItem) async {
         if metadataByID[item.objID] != nil { return }
-        if let cached = cache.metadata(for: item.cacheKey) {
-            metadataByID[item.objID] = cached
+        let oid = item.objID
+        let key = item.cacheKey
+        let cachedMeta: PhotoExifMetadata? = await Task.detached(priority: .userInitiated) {
+            GalleryImageCache.shared.metadata(for: key)
+        }.value
+        if let cachedMeta {
+            metadataByID[oid] = cachedMeta
             return
         }
         guard client.isConnected else { return }
-        let oid = item.objID
-        let key = item.cacheKey
-        Task {
-            do {
-                let meta = try await client.fetchMetadata(objID: oid)
-                let merged = metadataByID[oid]?.merged(with: meta) ?? meta
-                metadataByID[oid] = merged
-                cache.storeMetadata(merged, for: key)
-                if merged.hasGPS, let idx = items.firstIndex(where: { $0.objID == oid }) {
-                    items[idx].knownHasGPS = true
-                }
-            } catch {
-                // Metadata may be enriched once preview JPEG finishes
+        do {
+            let meta = try await client.fetchMetadata(objID: oid)
+            let merged = metadataByID[oid]?.merged(with: meta) ?? meta
+            metadataByID[oid] = merged
+            cache.storeMetadata(merged, for: key)
+            if merged.hasGPS, let idx = items.firstIndex(where: { $0.objID == oid }) {
+                items[idx].knownHasGPS = true
             }
+        } catch {
+            // Will still be enriched from JPEG ImageIO once preview finishes
         }
     }
 
@@ -441,7 +570,6 @@ final class GalleryStore: ObservableObject {
     func downloadAndSave(items toDownload: [CameraPhotoItem], preferRAW: Bool, lang: AppLanguage) {
         guard client.isConnected, downloadTask == nil, !toDownload.isEmpty else { return }
         activePreviewTask?.cancel()
-        prefetchTask?.cancel()
         if streamingObjID != nil {
             client.cancelActiveTransfer()
             streamingObjID = nil
@@ -532,7 +660,6 @@ final class GalleryStore: ObservableObject {
         downloadTask = nil
     }
 
-    /// Export a temporary file URL for iOS Share Sheet (uses cached preview or downloads full JPG).
     func prepareShareFile(for item: CameraPhotoItem) async -> URL? {
         if let cachedURL = cache.previewDataURL(for: item.cacheKey) {
             let dst = FileManager.default.temporaryDirectory.appendingPathComponent(item.primaryFileName)
@@ -569,6 +696,7 @@ final class GalleryStore: ObservableObject {
     func clearCache() {
         cache.clearAll()
         thumbnails.removeAll()
+        thumbLRUOrder.removeAll()
         previewImages.removeAll()
         metadataByID.removeAll()
         cacheSizeBytes = 0

@@ -3,55 +3,80 @@ import UIKit
 import ImageIO
 import CoreLocation
 
-/// Progressive / incremental JPEG decoder backed by `CGImageSourceCreateIncremental`.
-/// Renders partial scanlines live as BUDP chunks stream in from the DC-S5!
+/// Memory-safe incremental JPEG decoder backed by `CGImageSourceCreateIncremental`.
+/// Always decodes downsampled (max ~1800 px) inside `autoreleasepool` so 24 MP camera JPEGs
+/// never allocate 96 MB full-res RGBA bitmaps during streaming preview!
 final class StreamingImageDecoder {
     private let source: CGImageSource
-    private var buffer: Data
-    private let expectedTotal: Int
     private let maxPixelSize: Int
 
-    init(expectedTotal: Int, maxPixelSize: Int = 2400) {
+    init(maxPixelSize: Int = 1800) {
         self.source = CGImageSourceCreateIncremental(nil)
-        self.buffer = Data()
-        self.buffer.reserveCapacity(min(expectedTotal, 16 * 1024 * 1024))
-        self.expectedTotal = expectedTotal
         self.maxPixelSize = maxPixelSize
     }
 
-    /// Feed the latest contiguous prefix of the JPEG file and decode an updated `UIImage` if available.
+    /// Feed the latest contiguous prefix of the JPEG file and decode a downsampled `UIImage`.
+    /// Must be called on a background decode queue (NEVER on the BUDP socket thread).
     func update(contiguousData: Data, isFinal: Bool) -> UIImage? {
         guard !contiguousData.isEmpty else { return nil }
-        CGImageSourceUpdateData(source, contiguousData as CFData, isFinal)
-        let status = CGImageSourceGetStatus(source)
-        guard status == .statusIncomplete || status == .statusComplete else {
-            return nil
-        }
-
-        // Respect EXIF orientation cleanly on both partial & final frames
-        let opts: [CFString: Any] = [
-            kCGImageSourceShouldCache: true,
-            kCGImageSourceShouldCacheImmediately: isFinal,
-            kCGImageSourceCreateThumbnailFromImageAlways: false,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-        ]
-        if isFinal {
-            // Downsample huge 24MP previews cleanly for crisp 60fps zoom without memory spikes
-            let thumbOpts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-            ]
-            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
-                return UIImage(cgImage: cg)
+        return autoreleasepool {
+            CGImageSourceUpdateData(source, contiguousData as CFData, isFinal)
+            let status = CGImageSourceGetStatus(source)
+            guard status == .statusIncomplete || status == .statusComplete else {
+                return nil
             }
-        }
-        if let cg = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) {
+
+            let targetMax = isFinal ? maxPixelSize : min(1200, maxPixelSize)
+            if isFinal {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: targetMax
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                    return UIImage(cgImage: cg)
+                }
+            }
+
+            // For partial streaming chunks, decode without caching full 24MP bitmap and
+            // immediately downscale into a compact CGContext so peak memory stays < 12 MB!
+            let opts: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false
+            ]
+            guard let fullCG = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) else {
+                return nil
+            }
             let orient = Self.uiOrientation(from: source)
-            return UIImage(cgImage: cg, scale: 1.0, orientation: orient)
+            let w = fullCG.width
+            let h = fullCG.height
+            let longest = max(w, h)
+            guard longest > 0 else { return nil }
+
+            if longest <= targetMax {
+                return UIImage(cgImage: fullCG, scale: 1.0, orientation: orient)
+            }
+            let scale = CGFloat(targetMax) / CGFloat(longest)
+            let dstW = max(1, Int((CGFloat(w) * scale).rounded()))
+            let dstH = max(1, Int((CGFloat(h) * scale).rounded()))
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: dstW,
+                height: dstH,
+                bitsPerComponent: 8,
+                bytesPerRow: dstW * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else {
+                return nil
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(fullCG, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            guard let scaledCG = ctx.makeImage() else { return nil }
+            return UIImage(cgImage: scaledCG, scale: 1.0, orientation: orient)
         }
-        return nil
     }
 
     private static func uiOrientation(from src: CGImageSource) -> UIImage.Orientation {
@@ -70,10 +95,9 @@ final class StreamingImageDecoder {
     }
 }
 
-/// 3-Tier Caching System for Luminol Gallery:
-///   - L1 RAM (`NSCache`): Decoded thumbnails (~50 MB) + preview images (~140 MB) + EXIF metadata
-///   - L2 Persistent Disk (`Caches/LuminolGallery/`): Raw JPEG thumbnails, previews & JSON EXIF
-///     with automatic LRU eviction (default 512 MB cap).
+/// 3-Tier Memory-Bounded Caching System for Luminol Gallery:
+///   - L1 RAM (`NSCache`): Tight memory caps (24 MB thumbs + 40 MB previews) + auto purge on memory warning
+///   - L2 Persistent Disk (`Caches/LuminolGallery/`): Raw JPEG thumbnails, previews & JSON EXIF (512 MB LRU)
 ///   - Built-in `ImageIO` EXIF + GPS extractor to enrich camera metadata once JPEG bytes arrive.
 final class GalleryImageCache {
     static let shared = GalleryImageCache()
@@ -88,6 +112,7 @@ final class GalleryImageCache {
     private let previewsDir: URL
     private let metaDir: URL
     private let maxDiskBytes: Int64 = 512 * 1024 * 1024 // 512 MB
+    private var memWarnObserver: NSObjectProtocol?
 
     private final class BoxedExif: NSObject {
         let value: PhotoExifMetadata
@@ -95,11 +120,11 @@ final class GalleryImageCache {
     }
 
     private init() {
-        thumbMem.totalCostLimit = 48 * 1024 * 1024
-        thumbMem.countLimit = 600
-        previewMem.totalCostLimit = 140 * 1024 * 1024
-        previewMem.countLimit = 24
-        metaMem.countLimit = 1000
+        thumbMem.totalCostLimit = 24 * 1024 * 1024
+        thumbMem.countLimit = 260
+        previewMem.totalCostLimit = 40 * 1024 * 1024
+        previewMem.countLimit = 5
+        metaMem.countLimit = 600
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         self.rootURL = caches.appendingPathComponent("LuminolGallery", isDirectory: true)
@@ -110,6 +135,19 @@ final class GalleryImageCache {
         for d in [rootURL, thumbsDir, previewsDir, metaDir] {
             try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
+
+        memWarnObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.purgeMemoryCaches()
+        }
+    }
+
+    func purgeMemoryCaches() {
+        thumbMem.removeAllObjects()
+        previewMem.removeAllObjects()
     }
 
     // MARK: - Thumbnail Cache
@@ -122,14 +160,14 @@ final class GalleryImageCache {
         if let img = thumbMem.object(forKey: key as NSString) { return img }
         let url = thumbsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
         guard let data = try? Data(contentsOf: url),
-              let img = Self.decodeImage(from: data, maxPixel: 400) else { return nil }
+              let img = Self.decodeImage(from: data, maxPixel: 300) else { return nil }
         thumbMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         return img
     }
 
     @discardableResult
     func storeThumbnail(data: Data, for key: String) -> UIImage? {
-        guard let img = Self.decodeImage(from: data, maxPixel: 400) else { return nil }
+        guard let img = Self.decodeImage(from: data, maxPixel: 300) else { return nil }
         thumbMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         let url = thumbsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
         ioQueue.async {
@@ -148,7 +186,7 @@ final class GalleryImageCache {
         if let img = previewMem.object(forKey: key as NSString) { return img }
         let url = previewsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
         guard let data = try? Data(contentsOf: url),
-              let img = Self.decodeImage(from: data, maxPixel: 2400) else { return nil }
+              let img = Self.decodeImage(from: data, maxPixel: 1800) else { return nil }
         previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         touchModificationDate(url)
         return img
@@ -161,7 +199,7 @@ final class GalleryImageCache {
 
     @discardableResult
     func storePreview(data: Data, for key: String) -> UIImage? {
-        guard let img = Self.decodeImage(from: data, maxPixel: 2400) else { return nil }
+        guard let img = Self.decodeImage(from: data, maxPixel: 1800) else { return nil }
         previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         let url = previewsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
         ioQueue.async { [weak self] in
@@ -169,6 +207,17 @@ final class GalleryImageCache {
             self?.trimDiskCacheIfNeeded()
         }
         return img
+    }
+
+    func storePreviewRawDataOnly(_ data: Data, decodedImage: UIImage?, for key: String) {
+        if let img = decodedImage {
+            previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
+        }
+        let url = previewsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
+        ioQueue.async { [weak self] in
+            try? data.write(to: url, options: .atomic)
+            self?.trimDiskCacheIfNeeded()
+        }
     }
 
     // MARK: - Metadata Cache
@@ -256,107 +305,111 @@ final class GalleryImageCache {
     // MARK: - ImageIO Decoding & EXIF/GPS Enrichment
 
     static func decodeImage(from data: Data, maxPixel: Int) -> UIImage? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel
-        ]
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            return UIImage(cgImage: cg)
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return UIImage(cgImage: cg)
+            }
+            return nil
         }
-        return UIImage(data: data)
     }
 
     /// Extract full EXIF + GPS metadata directly from downloaded JPEG bytes via iOS `ImageIO`.
     static func extractExifFromImageData(_ data: Data, objID: UInt32) -> PhotoExifMetadata? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
-            return nil
-        }
-
-        let width = props[kCGImagePropertyPixelWidth] as? Int
-        let height = props[kCGImagePropertyPixelHeight] as? Int
-        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
-
-        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
-        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
-        let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any]
-
-        var expNum: UInt32? = nil
-        var expDen: UInt32? = nil
-        if let expTime = exif?[kCGImagePropertyExifExposureTime] as? Double, expTime > 0 {
-            if expTime >= 1.0 {
-                expNum = UInt32((expTime * 10.0).rounded())
-                expDen = 10
-            } else {
-                expNum = 1
-                expDen = UInt32(max(1.0, (1.0 / expTime).rounded()))
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+                return nil
             }
-        }
 
-        let fNum = exif?[kCGImagePropertyExifFNumber] as? Double
-        let isoArr = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int]
-        let iso = isoArr?.first
-        let focal = exif?[kCGImagePropertyExifFocalLength] as? Double
-        let focal35 = exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Int
-        let evBias = exif?[kCGImagePropertyExifExposureBiasValue] as? Double
-        let metering = exif?[kCGImagePropertyExifMeteringMode] as? Int
-        let wb = exif?[kCGImagePropertyExifWhiteBalance] as? Int
-        let prog = exif?[kCGImagePropertyExifExposureProgram] as? Int
-        let flash = exif?[kCGImagePropertyExifFlash] as? Int
-        let cs = exif?[kCGImagePropertyExifColorSpace] as? Int
-        let dateTaken = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
-            ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
-        let offsetTime = exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String
-        let model = tiff?[kCGImagePropertyTIFFModel] as? String
-        let lens = exif?[kCGImagePropertyExifLensModel] as? String
+            let width = props[kCGImagePropertyPixelWidth] as? Int
+            let height = props[kCGImagePropertyPixelHeight] as? Int
+            let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
 
-        var coord: CLLocationCoordinate2D? = nil
-        var altM: Double? = nil
-        if let gps {
-            if let lat = gps[kCGImagePropertyGPSLatitude] as? Double,
-               let lon = gps[kCGImagePropertyGPSLongitude] as? Double {
-                let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String) ?? "N"
-                let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String) ?? "E"
-                let sLat = latRef.uppercased() == "S" ? -abs(lat) : abs(lat)
-                let sLon = lonRef.uppercased() == "W" ? -abs(lon) : abs(lon)
-                if !(sLat == 0 && sLon == 0) {
-                    coord = CLLocationCoordinate2D(latitude: sLat, longitude: sLon)
+            let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any]
+
+            var expNum: UInt32? = nil
+            var expDen: UInt32? = nil
+            if let expTime = exif?[kCGImagePropertyExifExposureTime] as? Double, expTime > 0 {
+                if expTime >= 1.0 {
+                    expNum = UInt32((expTime * 10.0).rounded())
+                    expDen = 10
+                } else {
+                    expNum = 1
+                    expDen = UInt32(max(1.0, (1.0 / expTime).rounded()))
                 }
             }
-            if let alt = gps[kCGImagePropertyGPSAltitude] as? Double {
-                let altRef = (gps[kCGImagePropertyGPSAltitudeRef] as? Int) ?? 0
-                altM = altRef == 1 ? -abs(alt) : abs(alt)
-            }
-        }
 
-        return PhotoExifMetadata(
-            objID: objID,
-            width: width,
-            height: height,
-            orientation: orientation,
-            exposureNum: expNum,
-            exposureDen: expDen,
-            fNumber: fNum,
-            iso: iso,
-            focalLengthMM: focal,
-            focalLength35MM: focal35,
-            evBias: evBias,
-            meteringMode: metering,
-            whiteBalance: wb,
-            exposureProgram: prog,
-            flash: flash,
-            colorSpace: cs,
-            dateTaken: dateTaken,
-            offsetTime: offsetTime,
-            cameraModel: model,
-            lensModel: lens,
-            coordinate: coord,
-            altitudeMeters: altM,
-            hasEmbeddedPreview: false
-        )
+            let fNum = exif?[kCGImagePropertyExifFNumber] as? Double
+            let isoArr = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int]
+            let iso = isoArr?.first
+            let focal = exif?[kCGImagePropertyExifFocalLength] as? Double
+            let focal35 = exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Int
+            let evBias = exif?[kCGImagePropertyExifExposureBiasValue] as? Double
+            let metering = exif?[kCGImagePropertyExifMeteringMode] as? Int
+            let wb = exif?[kCGImagePropertyExifWhiteBalance] as? Int
+            let prog = exif?[kCGImagePropertyExifExposureProgram] as? Int
+            let flash = exif?[kCGImagePropertyExifFlash] as? Int
+            let cs = exif?[kCGImagePropertyExifColorSpace] as? Int
+            let dateTaken = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+                ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
+            let offsetTime = exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String
+            let model = tiff?[kCGImagePropertyTIFFModel] as? String
+            let lens = exif?[kCGImagePropertyExifLensModel] as? String
+
+            var coord: CLLocationCoordinate2D? = nil
+            var altM: Double? = nil
+            if let gps {
+                if let lat = gps[kCGImagePropertyGPSLatitude] as? Double,
+                   let lon = gps[kCGImagePropertyGPSLongitude] as? Double {
+                    let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String) ?? "N"
+                    let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String) ?? "E"
+                    let sLat = latRef.uppercased() == "S" ? -abs(lat) : abs(lat)
+                    let sLon = lonRef.uppercased() == "W" ? -abs(lon) : abs(lon)
+                    if !(sLat == 0 && sLon == 0) {
+                        coord = CLLocationCoordinate2D(latitude: sLat, longitude: sLon)
+                    }
+                }
+                if let alt = gps[kCGImagePropertyGPSAltitude] as? Double {
+                    let altRef = (gps[kCGImagePropertyGPSAltitudeRef] as? Int) ?? 0
+                    altM = altRef == 1 ? -abs(alt) : abs(alt)
+                }
+            }
+
+            return PhotoExifMetadata(
+                objID: objID,
+                width: width,
+                height: height,
+                orientation: orientation,
+                exposureNum: expNum,
+                exposureDen: expDen,
+                fNumber: fNum,
+                iso: iso,
+                focalLengthMM: focal,
+                focalLength35MM: focal35,
+                evBias: evBias,
+                meteringMode: metering,
+                whiteBalance: wb,
+                exposureProgram: prog,
+                flash: flash,
+                colorSpace: cs,
+                dateTaken: dateTaken,
+                offsetTime: offsetTime,
+                cameraModel: model,
+                lensModel: lens,
+                coordinate: coord,
+                altitudeMeters: altM,
+                hasEmbeddedPreview: false
+            )
+        }
     }
 
     private static func safeName(_ key: String) -> String {

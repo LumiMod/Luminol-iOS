@@ -260,19 +260,13 @@ final class GalleryClient {
                                 cameraHost: self.host,
                                 cameraBUDPPort: camPort,
                                 timeoutSec: 8.0,
-                                progressStepBytes: emitPrefixData ? (64 * 1024) : (256 * 1024),
-                                onContiguous: { blockSnap, contigLen in
+                                progressStepBytes: 256 * 1024,
+                                onContiguous: { _, contigLen in
+                                    // Progress-only during block receive: NEVER copy or decode on the UDP receive thread!
                                     let nowBytes = offset + contigLen
                                     let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
                                     let mbps = (Double(nowBytes) / 1_048_576.0) / dt
-                                    if emitPrefixData && contigLen < targetChunkLen {
-                                        var livePrefix = Data(capacity: nowBytes)
-                                        livePrefix.append(full)
-                                        livePrefix.append(blockSnap.prefix(contigLen))
-                                        onStreamUpdate(livePrefix, nowBytes, totalSize, mbps)
-                                    } else if !emitPrefixData {
-                                        onStreamUpdate(nil, nowBytes, totalSize, mbps)
-                                    }
+                                    onStreamUpdate(nil, nowBytes, totalSize, mbps)
                                 }
                             )
 
@@ -280,7 +274,10 @@ final class GalleryClient {
                             offset += chunkData.count
                             let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
                             let mbps = (Double(offset) / 1_048_576.0) / dt
-                            onStreamUpdate(emitPrefixData ? full : nil, offset, totalSize, mbps)
+                            // Emit a clean snapshot at chunk boundaries (chunk 0 = 128 KiB, then every 512 KiB)
+                            // for off-thread incremental JPEG rendering without starving BUDP SACK pacing!
+                            let snapshot: Data? = (emitPrefixData && offset < totalSize) ? full : nil
+                            onStreamUpdate(snapshot, offset, totalSize, mbps)
                         }
                     } else {
                         // TCP fallback streaming (EVT_TCP_CHUNK + EVT_CHUNK_DONE)
