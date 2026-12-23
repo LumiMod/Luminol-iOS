@@ -8,7 +8,7 @@ struct GalleryTabView: View {
 
     @State private var selectedViewerItem: CameraPhotoItem? = nil
     @State private var isSelecting = false
-    @State private var selectedIDs: Set<UInt32> = []
+    @State private var selectedKeys: Set<String> = []
     @State private var showBatchDownloadOptions = false
 
     private var lang: AppLanguage { bleManager.appLanguage }
@@ -50,7 +50,7 @@ struct GalleryTabView: View {
                     }
                     if let dl = store.downloadTask {
                         batchDownloadBar(dl)
-                    } else if isSelecting && !selectedIDs.isEmpty {
+                    } else if isSelecting && !selectedKeys.isEmpty {
                         selectionActionBar
                     }
                 }
@@ -60,26 +60,26 @@ struct GalleryTabView: View {
                 PhotoViewerView(
                     store: store,
                     items: store.filteredItems,
-                    initialObjID: item.objID,
+                    initialKey: item.cacheKey,
                     lang: lang
                 )
             }
             .confirmationDialog(
-                lang.t("Download \(selectedIDs.count) Selected", "下载已选 \(selectedIDs.count) 张"),
+                lang.t("Download \(selectedKeys.count) Selected", "下载已选 \(selectedKeys.count) 张"),
                 isPresented: $showBatchDownloadOptions,
                 titleVisibility: .visible
             ) {
-                let picked = store.filteredItems.filter { selectedIDs.contains($0.objID) }
+                let picked = store.filteredItems.filter { selectedKeys.contains($0.cacheKey) }
                 Button(lang.t("Download JPEG / Video", "下载原图 JPEG / 视频")) {
                     store.downloadAndSave(items: picked, preferRAW: false, lang: lang)
                     isSelecting = false
-                    selectedIDs.removeAll()
+                    selectedKeys.removeAll()
                 }
                 if picked.contains(where: { $0.mediaType.hasRAW }) {
                     Button(lang.t("Download RAW (.RW2)", "下载原图 RAW (.RW2)")) {
                         store.downloadAndSave(items: picked, preferRAW: true, lang: lang)
                         isSelecting = false
-                        selectedIDs.removeAll()
+                        selectedKeys.removeAll()
                     }
                 }
                 Button(lang.t("Cancel", "取消"), role: .cancel) {}
@@ -101,7 +101,7 @@ struct GalleryTabView: View {
             ToolbarItem(placement: .topBarLeading) {
                 Button(isSelecting ? lang.t("Cancel", "取消") : lang.t("Select", "选择")) {
                     isSelecting.toggle()
-                    if !isSelecting { selectedIDs.removeAll() }
+                    if !isSelecting { selectedKeys.removeAll() }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -122,7 +122,7 @@ struct GalleryTabView: View {
                     Divider()
                     Button(role: .destructive) {
                         isSelecting = false
-                        selectedIDs.removeAll()
+                        selectedKeys.removeAll()
                         store.disconnect()
                     } label: {
                         Label(lang.t("Disconnect", "断开连接"), systemImage: "wifi.slash")
@@ -309,21 +309,21 @@ struct GalleryTabView: View {
                                     ForEach(group.items) { item in
                                         GalleryGridCell(
                                             item: item,
-                                            thumbnail: store.thumbnails[item.objID],
-                                            hasGPS: item.knownHasGPS || (store.metadataByID[item.objID]?.hasGPS == true),
-                                            isSaved: store.savedObjIDs.contains(item.objID),
+                                            thumbnail: store.thumbnails[item.cacheKey],
+                                            hasGPS: item.knownHasGPS || (store.metadataByKey[item.cacheKey]?.hasGPS == true),
+                                            isSaved: store.savedKeys.contains(item.cacheKey),
                                             isSelecting: isSelecting,
-                                            isSelected: selectedIDs.contains(item.objID)
+                                            isSelected: selectedKeys.contains(item.cacheKey)
                                         )
                                         .onAppear {
                                             store.requestThumbnailIfNeeded(for: item)
                                         }
                                         .onTapGesture {
                                             if isSelecting {
-                                                if selectedIDs.contains(item.objID) {
-                                                    selectedIDs.remove(item.objID)
+                                                if selectedKeys.contains(item.cacheKey) {
+                                                    selectedKeys.remove(item.cacheKey)
                                                 } else {
-                                                    selectedIDs.insert(item.objID)
+                                                    selectedKeys.insert(item.cacheKey)
                                                 }
                                             } else {
                                                 selectedViewerItem = item
@@ -415,7 +415,7 @@ struct GalleryTabView: View {
 
     private var selectionActionBar: some View {
         HStack(spacing: 14) {
-            Text(lang.t("\(selectedIDs.count) selected", "已选 \(selectedIDs.count) 项"))
+            Text(lang.t("\(selectedKeys.count) selected", "已选 \(selectedKeys.count) 项"))
                 .font(.subheadline.weight(.semibold))
             Spacer()
             Button {

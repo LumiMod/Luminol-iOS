@@ -35,7 +35,7 @@ struct CameraPhotoItem: Identifiable, Hashable, Codable {
     let isHSP: Bool
     var knownHasGPS: Bool
 
-    var id: UInt32 { objID }
+    var id: String { cacheKey }
 
     var primaryFileName: String {
         switch mediaType {
@@ -337,4 +337,53 @@ func formatByteCount(_ bytes: UInt32) -> String {
         return String(format: "%.0f KB", b / 1024.0)
     }
     return "\(bytes) B"
+}
+
+/// WGS-84 <-> GCJ-02 coordinate helper for Apple Maps (`MKMapView`) in Mainland China.
+/// Camera EXIF GPS and `CLLocationManager` are strictly WGS-84, whereas Apple Maps tiles
+/// served by AutoNavi inside Mainland China use GCJ-02 (~300-600 m offset if unshifted).
+enum GeoCoordinateTransform {
+    private static let a: Double = 6378245.0
+    private static let ee: Double = 0.00669342162296594323
+
+    /// Returns true if the coordinate falls inside Mainland China (excluding HK, Macau, Taiwan).
+    static func isInMainlandChina(_ c: CLLocationCoordinate2D) -> Bool {
+        let lat = c.latitude, lon = c.longitude
+        guard lat >= 18.0 && lat <= 53.6 && lon >= 73.5 && lon <= 135.1 else { return false }
+        // Exclude Taiwan
+        if lat >= 21.8 && lat <= 25.4 && lon >= 119.9 && lon <= 122.1 { return false }
+        // Exclude Hong Kong & Macau
+        if lat >= 22.1 && lat <= 22.56 && lon >= 113.5 && lon <= 114.45 { return false }
+        return true
+    }
+
+    /// Convert raw EXIF WGS-84 coordinate to GCJ-02 for Apple Maps display in Mainland China.
+    static func wgs84ToGCJ02(_ wgs: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard isInMainlandChina(wgs) else { return wgs }
+        var dLat = transformLat(wgs.longitude - 105.0, wgs.latitude - 35.0)
+        var dLon = transformLon(wgs.longitude - 105.0, wgs.latitude - 35.0)
+        let radLat = wgs.latitude / 180.0 * .pi
+        var magic = sin(radLat)
+        magic = 1.0 - ee * magic * magic
+        let sqrtMagic = sqrt(magic)
+        dLat = (dLat * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtMagic) * .pi)
+        dLon = (dLon * 180.0) / (a / sqrtMagic * cos(radLat) * .pi)
+        return CLLocationCoordinate2D(latitude: wgs.latitude + dLat, longitude: wgs.longitude + dLon)
+    }
+
+    private static func transformLat(_ x: Double, _ y: Double) -> Double {
+        var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * .pi) + 20.0 * sin(2.0 * x * .pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(y * .pi) + 40.0 * sin(y / 3.0 * .pi)) * 2.0 / 3.0
+        ret += (160.0 * sin(y / 12.0 * .pi) + 320.0 * sin(y * .pi / 30.0)) * 2.0 / 3.0
+        return ret
+    }
+
+    private static func transformLon(_ x: Double, _ y: Double) -> Double {
+        var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * .pi) + 20.0 * sin(2.0 * x * .pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(x * .pi) + 40.0 * sin(x / 3.0 * .pi)) * 2.0 / 3.0
+        ret += (150.0 * sin(x / 12.0 * .pi) + 300.0 * sin(x / 30.0 * .pi)) * 2.0 / 3.0
+        return ret
+    }
 }
