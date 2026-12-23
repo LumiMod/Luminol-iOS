@@ -13,9 +13,19 @@ struct PhotoInspectorSheet: View {
     @State private var placeName: String? = nil
     @State private var copiedCoords = false
     @State private var satelliteMap = false
-    @State private var useChinaGCJ02 = false
+    @State private var useChinaGCJ02: Bool
     @State private var userOverrodeDatum = false
-    @State private var isMainlandChinaLocation = false
+    @State private var isMainlandChinaLocation: Bool
+    @State private var didRefineGeocode = false
+
+    init(item: CameraPhotoItem, metadata: PhotoExifMetadata?, lang: AppLanguage) {
+        self.item = item
+        self.metadata = metadata
+        self.lang = lang
+        let inCN = metadata?.coordinate.map { GeoCoordinateTransform.isInMainlandChina($0) } ?? false
+        _isMainlandChinaLocation = State(initialValue: inCN)
+        _useChinaGCJ02 = State(initialValue: inCN)
+    }
 
     private func mapDisplayCoordinate(for rawWGS84: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
         useChinaGCJ02 ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84) : rawWGS84
@@ -46,11 +56,10 @@ struct PhotoInspectorSheet: View {
             }
             .onAppear {
                 if let c = metadata?.coordinate {
-                    let inCN = GeoCoordinateTransform.isInMainlandChina(c)
-                    isMainlandChinaLocation = inCN
-                    useChinaGCJ02 = inCN
-                    // CLGeocoder expects authentic raw WGS-84 (iOS handles region conversion internally)
-                    reverseGeocode(c)
+                    let display = mapDisplayCoordinate(for: c)
+                    // Apple CLGeocoder on iOS in Mainland China queries AutoNavi (GCJ-02),
+                    // whereas overseas queries use WGS-84.
+                    reverseGeocode(display, rawWGS84: c, allowBoundaryRetry: true)
                 }
             }
         }
@@ -131,6 +140,8 @@ struct PhotoInspectorSheet: View {
                                 Button {
                                     userOverrodeDatum = true
                                     useChinaGCJ02.toggle()
+                                    let updated = mapDisplayCoordinate(for: coord)
+                                    reverseGeocode(updated, rawWGS84: coord, allowBoundaryRetry: false)
                                 } label: {
                                     Text(useChinaGCJ02 ? "GCJ-02" : "WGS-84")
                                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -306,8 +317,12 @@ struct PhotoInspectorSheet: View {
 
     // MARK: - Geocoding & Apple Maps
 
-    private func reverseGeocode(_ coord: CLLocationCoordinate2D) {
-        let loc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+    private func reverseGeocode(
+        _ queryCoord: CLLocationCoordinate2D,
+        rawWGS84: CLLocationCoordinate2D,
+        allowBoundaryRetry: Bool
+    ) {
+        let loc = CLLocation(latitude: queryCoord.latitude, longitude: queryCoord.longitude)
         CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
             guard let pm = placemarks?.first else { return }
             let parts = [pm.locality, pm.subLocality, pm.name].compactMap { $0 }
@@ -321,8 +336,13 @@ struct PhotoInspectorSheet: View {
                 // Refine China/overseas boundary using Apple's authoritative CLPlacemark country code
                 if pm.isoCountryCode != nil {
                     self.isMainlandChinaLocation = isoCN
-                    if !self.userOverrodeDatum {
+                    if !self.userOverrodeDatum && self.useChinaGCJ02 != isoCN {
                         self.useChinaGCJ02 = isoCN
+                        if allowBoundaryRetry && !self.didRefineGeocode {
+                            self.didRefineGeocode = true
+                            let refined = isoCN ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84) : rawWGS84
+                            self.reverseGeocode(refined, rawWGS84: rawWGS84, allowBoundaryRetry: false)
+                        }
                     }
                 }
             }
