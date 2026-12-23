@@ -18,11 +18,11 @@ struct PhotoViewerView: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    init(store: GalleryStore, items: [CameraPhotoItem], initialObjID: UInt32, lang: AppLanguage) {
+    init(store: GalleryStore, items: [CameraPhotoItem], initialKey: String, lang: AppLanguage) {
         self.store = store
         self.items = items
         self.lang = lang
-        let idx = items.firstIndex(where: { $0.objID == initialObjID }) ?? 0
+        let idx = items.firstIndex(where: { $0.cacheKey == initialKey }) ?? 0
         self._currentIndex = State(initialValue: idx)
     }
 
@@ -33,7 +33,7 @@ struct PhotoViewerView: View {
 
     private var currentMeta: PhotoExifMetadata? {
         guard let item = currentItem else { return nil }
-        return store.metadataByID[item.objID]
+        return store.metadataByKey[item.cacheKey]
     }
 
     var body: some View {
@@ -173,7 +173,7 @@ struct PhotoViewerView: View {
 
             Spacer()
 
-            if let it = currentItem, store.streamingObjID == it.objID {
+            if let it = currentItem, store.streamingKey == it.cacheKey {
                 HStack(spacing: 6) {
                     ProgressView()
                         .tint(.white)
@@ -266,7 +266,7 @@ struct PhotoViewerView: View {
                     }
                 } label: {
                     VStack(spacing: 4) {
-                        let isSaved = currentItem.map { store.savedObjIDs.contains($0.objID) } ?? false
+                        let isSaved = currentItem.map { store.savedKeys.contains($0.cacheKey) } ?? false
                         Image(systemName: isSaved ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                             .font(.title3)
                             .foregroundStyle(isSaved ? .green : .white)
@@ -343,8 +343,8 @@ struct PhotoViewerView: View {
 private struct ViewportPhotoPager: UIViewControllerRepresentable {
     let items: [CameraPhotoItem]
     @Binding var currentIndex: Int
-    let previewImages: [UInt32: UIImage]
-    let thumbnails: [UInt32: UIImage]
+    let previewImages: [String: UIImage]
+    let thumbnails: [String: UIImage]
     let onSingleTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -376,8 +376,9 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
         // Update the currently visible viewport page in-place when streaming preview finishes!
         if visible.pageIndex >= 0 && visible.pageIndex < items.count {
             let item = items[visible.pageIndex]
-            let img = previewImages[item.objID] ?? thumbnails[item.objID]
-            let isCrisp = previewImages[item.objID] != nil
+            let key = item.cacheKey
+            let img = previewImages[key] ?? thumbnails[key]
+            let isCrisp = previewImages[key] != nil
             visible.updateImage(img, isCrisp: isCrisp)
         }
     }
@@ -391,8 +392,9 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
 
         func makePage(at index: Int) -> ZoomablePhotoPageController {
             let item = parent.items[index]
-            let img = parent.previewImages[item.objID] ?? parent.thumbnails[item.objID]
-            let isCrisp = parent.previewImages[item.objID] != nil
+            let key = item.cacheKey
+            let img = parent.previewImages[key] ?? parent.thumbnails[key]
+            let isCrisp = parent.previewImages[key] != nil
             return ZoomablePhotoPageController(
                 pageIndex: index,
                 image: img,
