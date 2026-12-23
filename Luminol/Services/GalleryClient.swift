@@ -144,12 +144,22 @@ final class GalleryClient {
             ioQueue.async {
                 do {
                     self.clearCancelFlag()
-                    let reqID = self.allocReqID()
                     let payload = GalleryProtocol.encodeThumbBatchPayload(objIDs: objIDs)
-                    let frame = try self.sendAndWaitResponse(
-                        cmd: .thumbBatch, reqID: reqID, payload: payload, expected: .thumbBatch, timeoutSec: 8.0
-                    )
-                    guard let rsp = GalleryProtocol.decodeThumbBatchResponse(frame.payload) else {
+                    var frame: GalleryProtocol.Frame? = nil
+                    var reqID: UInt16 = 0
+                    for attempt in 0..<4 {
+                        reqID = self.allocReqID()
+                        do {
+                            frame = try self.sendAndWaitResponse(
+                                cmd: .thumbBatch, reqID: reqID, payload: payload, expected: .thumbBatch, timeoutSec: 8.0
+                            )
+                            break
+                        } catch GalleryClientError.serverStatus(let st)
+                            where st == GalleryProtocol.Status.busy.rawValue && attempt < 3 {
+                            usleep(25_000)
+                        }
+                    }
+                    guard let frame, let rsp = GalleryProtocol.decodeThumbBatchResponse(frame.payload) else {
                         throw GalleryClientError.protocolError("Invalid RSP_THUMB_BATCH")
                     }
                     guard rsp.status == GalleryProtocol.Status.ok.rawValue else {
