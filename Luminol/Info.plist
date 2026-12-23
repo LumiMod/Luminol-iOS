@@ -25,7 +25,7 @@
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Luminol connects to your LUMIX DC-S5 over Bluetooth Low Energy to sync GPS coordinates and camera time, including while locked in the background.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Luminol connects to your LUMIX DC-S5 over local Wi-Fi (TCP &amp; high-speed BUDP) to preview and download photos from your camera.</string>
+	<string>Luminol connects to your LUMIX DC-S5 over local Wi-Fi to browse and download photos from your camera.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Luminol reads your GPS location only while connected to your camera so photos taken with the phone locked receive accurate EXIF coordinates.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

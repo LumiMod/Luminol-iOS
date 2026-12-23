@@ -72,8 +72,8 @@ enum GallerySlotFilter: Int, CaseIterable, Identifiable {
     func title(in lang: AppLanguage) -> String {
         switch self {
         case .all: return lang.t("All", "全部")
-        case .sd1: return "SD1"
-        case .sd2: return "SD2"
+        case .sd1: return lang.t("Card 1", "卡槽 1")
+        case .sd2: return lang.t("Card 2", "卡槽 2")
         }
     }
 }

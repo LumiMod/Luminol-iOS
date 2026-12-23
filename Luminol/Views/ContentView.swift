@@ -114,7 +114,7 @@ private struct SyncTabView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         if let st = manager.cameraStatus, st.flags.contains(.lowPowerActive) {
-                            Text(lang.t("ECO BLE", "省电蓝牙"))
+                            Text(lang.t("Power Saving", "省电模式"))
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -279,7 +279,7 @@ private struct SyncTabView: View {
             }
 
             if let st = manager.cameraStatus {
-                LabeledContent(lang.t("Camera EXIF", "相机 EXIF 定位")) {
+                LabeledContent(lang.t("Camera Location", "相机定位状态")) {
                     HStack(spacing: 6) {
                         Text(st.flags.contains(.hasFix) ? lang.t("Active", "有效") : lang.t("Empty", "空"))
                             .foregroundStyle(st.flags.contains(.hasFix) ? .green : .secondary)
@@ -564,8 +564,8 @@ private struct SettingsTabView: View {
                 Button(lang.t("Cancel", "取消"), role: .cancel) {}
             } message: {
                 Text(lang.t(
-                    "Cached thumbnails, streaming previews, and EXIF metadata will be removed. Photos on your camera are untouched.",
-                    "仅清除手机本地缓存的缩略图、预览图和 EXIF 元数据，不会删除相机 SD 卡内的照片。"
+                    "Only local cached previews and photo details on your iPhone will be cleared. Photos on your camera are untouched.",
+                    "仅清除手机本地缓存的预览图和照片信息，不会删除相机存储卡内的原片。"
                 ))
             }
             .confirmationDialog(
@@ -680,7 +680,7 @@ private struct SettingsTabView: View {
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         return Section(lang.t("About", "关于")) {
             LabeledContent(lang.t("Version", "版本"), value: appVer)
-            LabeledContent(lang.t("Protocol", "协议"), value: "BLE GATT v1 · BUDP Gallery v1")
+            LabeledContent(lang.t("Camera", "支持机型"), value: "LUMIX DC-S5 / S5D")
         }
     }
 }
@@ -720,8 +720,8 @@ private struct CameraScannerSheet: View {
                                 Text(lang.t("Searching for Luminol-S5...", "正在搜索 Luminol-S5..."))
                                     .font(.subheadline)
                                 Text(lang.t(
-                                    "Enable Luminol → GPS Sync on your DC-S5.",
-                                    "请在 DC-S5 的 Luminol 菜单中开启「GPS同步」。"
+                                    "Enable Luminol → Location Sync on your DC-S5.",
+                                    "请在 DC-S5 的 Luminol 菜单中开启「蓝牙定位」。"
                                 ))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)

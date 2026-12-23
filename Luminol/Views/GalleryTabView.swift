@@ -109,14 +109,14 @@ struct GalleryTabView: View {
                     Button {
                         Task { await store.reloadCatalog(forceRescan: true) }
                     } label: {
-                        Label(lang.t("Rescan SD Cards", "重新扫描 SD 卡"), systemImage: "arrow.clockwise")
+                        Label(lang.t("Refresh Photos", "刷新照片列表"), systemImage: "arrow.clockwise")
                     }
                     Button {
                         store.toggleHighSpeedMode()
                     } label: {
                         Label(
-                            lang.t("Toggle High-Speed Wi-Fi", "切换高速 Wi-Fi 模式"),
-                            systemImage: "bolt.horizontal.circle"
+                            lang.t("High-Speed Transfer", "切换高速传输"),
+                            systemImage: "bolt.circle"
                         )
                     }
                     Divider()
@@ -148,15 +148,15 @@ struct GalleryTabView: View {
         List {
             Section {
                 HStack(spacing: 12) {
-                    Image(systemName: "bolt.horizontal.circle.fill")
+                    Image(systemName: "photo.stack.fill")
                         .font(.title2)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color.accentColor)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(lang.t("High-Speed BUDP Album", "BUDP 高速无线相册"))
+                        Text(lang.t("Wireless Camera Album", "相机无线相册"))
                             .font(.headline)
                         Text(lang.t(
-                            "Enable Luminol → iOS Gallery (galios.s5p) on your DC-S5, then join the same Wi-Fi or camera AP.",
-                            "在相机开启 Luminol → iOS 相册（galios.s5p），手机与相机处于同一 Wi-Fi 或连接相机热点即可极速预览。"
+                            "Turn on Wireless Album in your camera's Luminol menu, then join the same Wi-Fi or camera hotspot.",
+                            "在相机的 Luminol 菜单中开启「无线相册」，让手机与相机连接同一 Wi-Fi 或相机热点即可浏览和下载照片。"
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -165,17 +165,17 @@ struct GalleryTabView: View {
                 .padding(.vertical, 4)
             }
 
-            Section(lang.t("Discovered Cameras (LAN / AP)", "发现的相机（局域网 / 热点）")) {
+            Section(lang.t("Nearby Cameras", "附近的相机")) {
                 if store.connectionState == .discovering {
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text(lang.t("Searching local network (:5589)...", "正在搜索局域网与热点 (:5589)..."))
+                        Text(lang.t("Searching for cameras...", "正在搜索附近的相机..."))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 } else if store.discoveredCameras.isEmpty {
                     HStack {
-                        Text(lang.t("No cameras found yet", "暂未自动发现相机"))
+                        Text(lang.t("No cameras found yet", "暂未发现相机"))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -190,39 +190,60 @@ struct GalleryTabView: View {
                         Button {
                             store.connect(to: cam.host, port: cam.tcpPort)
                         } label: {
-                            HStack {
+                            HStack(spacing: 12) {
+                                Image(systemName: "camera.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.green)
+                                    .frame(width: 32)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(cam.name)
-                                            .font(.headline)
-                                            .foregroundStyle(.primary)
-                                        if cam.budpReady {
-                                            Text("BUDP")
-                                                .font(.system(size: 10, weight: .bold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.green.opacity(0.2))
-                                                .foregroundStyle(.green)
-                                                .clipShape(Capsule())
-                                        }
-                                    }
-                                    Text("\(cam.host):\(cam.tcpPort) · SD1: \(cam.sd1Count) · SD2: \(cam.sd2Count)")
-                                        .font(.system(.caption, design: .monospaced))
+                                    Text(cam.name)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    let totalPhotos = cam.sd1Count + cam.sd2Count
+                                    if cam.sd2Count > 0 {
+                                        Text(lang.t(
+                                            "Card 1: \(cam.sd1Count) · Card 2: \(cam.sd2Count)",
+                                            "卡槽 1：\(cam.sd1Count) 张 · 卡槽 2：\(cam.sd2Count) 张"
+                                        ))
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
+                                    } else {
+                                        Text(lang.t(
+                                            "\(totalPhotos) photos on camera",
+                                            "相机内共 \(totalPhotos) 张照片"
+                                        ))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    if bleManager.debugMode {
+                                        Text("\(cam.host):\(cam.tcpPort)")
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            .padding(.vertical, 2)
                         }
                     }
                 }
             }
 
-            Section(lang.t("Direct Connect", "手动 / 热点直连")) {
+            Section(lang.t("Other Ways to Connect", "其他连接方式")) {
+                Button {
+                    store.connect(to: GalleryProtocol.defaultAPHost)
+                } label: {
+                    Label(
+                        lang.t("Connect Camera Hotspot", "连接相机直连热点"),
+                        systemImage: "personalhotspot"
+                    )
+                }
+
                 HStack {
-                    TextField("192.168.54.1", text: $store.manualHost)
+                    TextField(lang.t("Camera IP Address", "输入相机地址"), text: $store.manualHost)
                         .keyboardType(.numbersAndPunctuation)
                         .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled()
@@ -233,26 +254,24 @@ struct GalleryTabView: View {
                     .controlSize(.small)
                 }
 
-                Button {
-                    store.connect(to: GalleryProtocol.defaultAPHost)
-                } label: {
-                    Label(
-                        lang.t("Quick Connect Camera AP (192.168.54.1)", "一键连接相机独立热点 (192.168.54.1)"),
-                        systemImage: "personalhotspot"
-                    )
+                Toggle(isOn: $store.preferHighSpeed) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(lang.t("High-Speed Transfer", "高速无线传输"))
+                        Text(lang.t(
+                            "Faster photo previews and downloads",
+                            "提升照片预览加载与原图下载速度"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
-
-                Toggle(
-                    lang.t("Auto High-Speed Wi-Fi (8.5 MB/s BUDP)", "自动开启高速 Wi-Fi 模式 (8.5 MB/s BUDP)"),
-                    isOn: $store.preferHighSpeed
-                )
             }
 
-            if case .connecting(let h) = store.connectionState {
+            if case .connecting = store.connectionState {
                 Section {
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text(lang.t("Connecting to \(h)...", "正在连接 \(h)..."))
+                        Text(lang.t("Connecting to camera...", "正在连接相机..."))
                             .font(.subheadline)
                     }
                 }
@@ -345,33 +364,30 @@ struct GalleryTabView: View {
 
     private var statusAndFilterHeader: some View {
         VStack(spacing: 8) {
-            if case .connected(let host, let model, let budp, let highSpeed) = store.connectionState {
+            if case .connected(let host, let model, _, let highSpeed) = store.connectionState {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(Color.green)
                         .frame(width: 8, height: 8)
-                    Text("\(model) · \(host)")
+                    Text(bleManager.debugMode ? "\(model) · \(host)" : model)
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
+                    if !store.filteredItems.isEmpty {
+                        Text(lang.t("\(store.filteredItems.count) items", "共 \(store.filteredItems.count) 项"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    if budp {
-                        Text(highSpeed ? "BUDP HS" : "BUDP")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
+                    if highSpeed {
+                        Label(lang.t("Fast", "高速"), systemImage: "bolt.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.22))
+                            .background(Color.green.opacity(0.18))
                             .foregroundStyle(.green)
                             .clipShape(Capsule())
-                    } else {
-                        Text("TCP")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.22))
-                            .foregroundStyle(.orange)
-                            .clipShape(Capsule())
                     }
-                    if store.lastSpeedMBps > 0.1 {
+                    if bleManager.debugMode && store.lastSpeedMBps > 0.1 {
                         Text(String(format: "%.1f MB/s", store.lastSpeedMBps))
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -379,6 +395,7 @@ struct GalleryTabView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
+                .padding(.bottom, store.hasBothSlots ? 0 : 6)
             }
 
             if store.hasBothSlots {
@@ -437,12 +454,15 @@ struct GalleryTabView: View {
     private func batchDownloadBar(_ dl: GalleryDownloadTaskState) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("\(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))")
-                    .font(.caption.weight(.semibold))
+                Text(lang.t(
+                    "Saving \(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))",
+                    "正在保存 \(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))"
+                ))
+                .font(.caption.weight(.semibold))
                 Spacer()
-                Text(String(format: "%.1f MB/s", dl.speedMBps))
+                Text("\(Int(dl.fraction * 100))%")
                     .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(.secondary)
                 Button {
                     store.cancelDownload()
                 } label: {
