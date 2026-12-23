@@ -121,7 +121,15 @@ struct PhotoViewerView: View {
                     .presentationDragIndicator(.visible)
             }
         }
-        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+        .sheet(
+            isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } }),
+            onDismiss: {
+                if let url = shareURL {
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    shareURL = nil
+                }
+            }
+        ) {
             if let url = shareURL {
                 ActivityShareSheet(items: [url])
             }
@@ -146,14 +154,6 @@ struct PhotoViewerView: View {
                         "下载原图 RAW (\(formatByteCount(it.rawSize)))"
                     )) {
                         store.downloadAndSave(items: [it], preferRAW: true, lang: lang)
-                    }
-                }
-                if it.mediaType.isVideo {
-                    Button(lang.t(
-                        "Download Video (\(formatByteCount(it.jpgSize)))",
-                        "下载视频 (\(formatByteCount(it.jpgSize)))"
-                    )) {
-                        store.downloadAndSave(items: [it], preferRAW: false, lang: lang)
                     }
                 }
             }
@@ -307,11 +307,20 @@ struct PhotoViewerView: View {
 
                 Button {
                     guard let it = currentItem, !isPreparingShare else { return }
+                    let expectedKey = it.cacheKey
                     isPreparingShare = true
                     Task {
                         let url = await store.prepareShareFile(for: it)
                         isPreparingShare = false
-                        shareURL = url
+                        if let url {
+                            if currentItem?.cacheKey == expectedKey {
+                                shareURL = url
+                            } else {
+                                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                            }
+                        } else {
+                            store.notifyBanner(lang.t("Failed to prepare file for sharing", "准备分享文件失败"))
+                        }
                     }
                 } label: {
                     VStack(spacing: 4) {

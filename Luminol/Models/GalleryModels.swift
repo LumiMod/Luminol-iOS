@@ -58,7 +58,7 @@ struct CameraPhotoItem: Identifiable, Hashable, Codable {
     /// Stable cache fingerprint across sessions (invalidates automatically if card/file changes).
     var cacheKey: String {
         let ts = Int64(captureDate.timeIntervalSince1970)
-        return "s\(slotIndex)_\(dirName)_\(stem)_\(jpgSize)_\(rawSize)_\(ts)"
+        return "s\(slotIndex)_\(dirName)_\(stem)_m\(mediaType.rawValue)_\(jpgSize)_\(rawSize)_\(ts)"
     }
 }
 
@@ -276,7 +276,11 @@ struct PhotoExifMetadata: Codable, Equatable {
         if m.focalLength35MM == nil { m.focalLength35MM = other.focalLength35MM }
         if m.evBias == nil { m.evBias = other.evBias }
         if m.meteringMode == nil { m.meteringMode = other.meteringMode }
+        if m.whiteBalance == nil { m.whiteBalance = other.whiteBalance }
         if m.exposureProgram == nil { m.exposureProgram = other.exposureProgram }
+        if m.flash == nil { m.flash = other.flash }
+        if m.colorSpace == nil { m.colorSpace = other.colorSpace }
+        if m.orientation <= 1 && other.orientation > 1 { m.orientation = other.orientation }
         if m.dateTaken == nil { m.dateTaken = other.dateTaken }
         if m.offsetTime == nil { m.offsetTime = other.offsetTime }
         if m.cameraModel == nil { m.cameraModel = other.cameraModel }
@@ -356,7 +360,7 @@ enum GeoCoordinateTransform {
         (111.1, 19.6), (110.5, 20.3), (112.0, 21.5), (113.5, 22.1), (114.5, 22.5),
         (116.8, 23.3), (118.2, 24.4), (119.7, 25.4), (120.7, 27.1), (122.2, 30.8),
         (121.9, 31.8), (120.5, 34.4), (119.3, 35.1), (122.7, 36.9), (122.1, 37.6),
-        (119.0, 37.5), (117.8, 39.1), (121.2, 38.8), (124.2, 39.8), (124.4, 40.1),
+        (119.0, 37.5), (117.8, 39.1), (121.1, 38.7), (122.4, 39.2), (124.2, 39.8), (124.4, 40.1),
         (126.9, 41.8), (128.1, 42.0), (130.6, 42.4), (131.3, 44.9), (133.2, 45.2),
         (134.8, 48.4), (130.5, 48.0), (127.5, 50.2), (124.0, 53.3), (121.5, 53.5),
         (119.9, 50.1), (117.5, 49.5), (115.5, 47.8), (119.5, 46.7), (115.0, 44.8),
@@ -369,8 +373,9 @@ enum GeoCoordinateTransform {
     static func isInMainlandChina(_ c: CLLocationCoordinate2D) -> Bool {
         let lat = c.latitude, lon = c.longitude
         guard lat >= 18.0 && lat <= 53.6 && lon >= 73.5 && lon <= 135.1 else { return false }
-        // Exclude Hong Kong & Macau enclaves along the southern coast
-        if lat >= 22.12 && lat <= 22.56 && lon >= 113.50 && lon <= 114.45 { return false }
+        // Exclude Hong Kong (south of Shenzhen River) & Macau enclaves without clipping Shenzhen / Zhuhai
+        if lat >= 22.15 && lat <= 22.50 && lon >= 113.83 && lon <= 114.45 { return false }
+        if lat >= 22.11 && lat <= 22.215 && lon >= 113.52 && lon <= 113.60 { return false }
         // Ray-casting point-in-polygon test against Mainland China border
         var inside = false
         let poly = chinaMainlandPolygon
@@ -387,8 +392,10 @@ enum GeoCoordinateTransform {
     }
 
     /// Convert raw EXIF WGS-84 coordinate to GCJ-02 for Apple Maps display in Mainland China.
-    static func wgs84ToGCJ02(_ wgs: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
-        guard isInMainlandChina(wgs) else { return wgs }
+    /// Pass `force: true` when caller already verified Mainland China via `CLPlacemark.isoCountryCode == "CN"`
+    /// or explicit user toggle so border cities are never silently skipped.
+    static func wgs84ToGCJ02(_ wgs: CLLocationCoordinate2D, force: Bool = false) -> CLLocationCoordinate2D {
+        guard force || isInMainlandChina(wgs) else { return wgs }
         var dLat = transformLat(wgs.longitude - 105.0, wgs.latitude - 35.0)
         var dLon = transformLon(wgs.longitude - 105.0, wgs.latitude - 35.0)
         let radLat = wgs.latitude / 180.0 * .pi

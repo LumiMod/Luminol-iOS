@@ -16,19 +16,28 @@ struct PhotoInspectorSheet: View {
     @State private var useChinaGCJ02: Bool
     @State private var userOverrodeDatum = false
     @State private var isMainlandChinaLocation: Bool
+    @State private var initializedFromCoord: Bool
     @State private var didRefineGeocode = false
+    @State private var geocoder = CLGeocoder()
 
     init(item: CameraPhotoItem, metadata: PhotoExifMetadata?, lang: AppLanguage) {
         self.item = item
         self.metadata = metadata
         self.lang = lang
+        let hasCoord = metadata?.coordinate != nil
         let inCN = metadata?.coordinate.map { GeoCoordinateTransform.isInMainlandChina($0) } ?? false
         _isMainlandChinaLocation = State(initialValue: inCN)
         _useChinaGCJ02 = State(initialValue: inCN)
+        _initializedFromCoord = State(initialValue: hasCoord)
     }
 
     private func mapDisplayCoordinate(for rawWGS84: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
-        useChinaGCJ02 ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84) : rawWGS84
+        useChinaGCJ02 ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84, force: true) : rawWGS84
+    }
+
+    private var geocodeTaskID: String {
+        guard let c = metadata?.coordinate else { return "none" }
+        return String(format: "%.6f,%.6f,%d", c.latitude, c.longitude, useChinaGCJ02 ? 1 : 0)
     }
 
     private static let dateFmt: DateFormatter = {
@@ -54,13 +63,21 @@ struct PhotoInspectorSheet: View {
                     Button(lang.t("Done", "完成")) { dismiss() }
                 }
             }
-            .onAppear {
-                if let c = metadata?.coordinate {
-                    let display = mapDisplayCoordinate(for: c)
-                    // Apple CLGeocoder on iOS in Mainland China queries AutoNavi (GCJ-02),
-                    // whereas overseas queries use WGS-84.
-                    reverseGeocode(display, rawWGS84: c, allowBoundaryRetry: true)
+            .task(id: geocodeTaskID) {
+                guard let c = metadata?.coordinate else { return }
+                if !initializedFromCoord {
+                    let inCN = GeoCoordinateTransform.isInMainlandChina(c)
+                    isMainlandChinaLocation = inCN
+                    if !userOverrodeDatum { useChinaGCJ02 = inCN }
+                    initializedFromCoord = true
                 }
+                let display = mapDisplayCoordinate(for: c)
+                // Apple CLGeocoder on iOS in Mainland China queries AutoNavi (GCJ-02),
+                // whereas overseas queries use WGS-84.
+                reverseGeocode(display, rawWGS84: c, allowBoundaryRetry: !userOverrodeDatum)
+            }
+            .onDisappear {
+                geocoder.cancelGeocode()
             }
         }
     }
@@ -136,12 +153,10 @@ struct PhotoInspectorSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
 
                         HStack(spacing: 6) {
-                            if inChina {
+                            if inChina || userOverrodeDatum {
                                 Button {
                                     userOverrodeDatum = true
                                     useChinaGCJ02.toggle()
-                                    let updated = mapDisplayCoordinate(for: coord)
-                                    reverseGeocode(updated, rawWGS84: coord, allowBoundaryRetry: false)
                                 } label: {
                                     Text(useChinaGCJ02 ? "GCJ-02" : "WGS-84")
                                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -322,8 +337,9 @@ struct PhotoInspectorSheet: View {
         rawWGS84: CLLocationCoordinate2D,
         allowBoundaryRetry: Bool
     ) {
+        geocoder.cancelGeocode()
         let loc = CLLocation(latitude: queryCoord.latitude, longitude: queryCoord.longitude)
-        CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
+        geocoder.reverseGeocodeLocation(loc) { placemarks, _ in
             guard let pm = placemarks?.first else { return }
             let parts = [pm.locality, pm.subLocality, pm.name].compactMap { $0 }
             var unique: [String] = []
@@ -334,14 +350,13 @@ struct PhotoInspectorSheet: View {
                     self.placeName = unique.joined(separator: " · ")
                 }
                 // Refine China/overseas boundary using Apple's authoritative CLPlacemark country code
-                if pm.isoCountryCode != nil {
+                if pm.isoCountryCode != nil && !self.userOverrodeDatum {
                     self.isMainlandChinaLocation = isoCN
-                    if !self.userOverrodeDatum && self.useChinaGCJ02 != isoCN {
+                    if self.useChinaGCJ02 != isoCN {
                         self.useChinaGCJ02 = isoCN
                         if allowBoundaryRetry && !self.didRefineGeocode {
                             self.didRefineGeocode = true
-                            let refined = isoCN ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84) : rawWGS84
-                            self.reverseGeocode(refined, rawWGS84: rawWGS84, allowBoundaryRetry: false)
+                            // Changing `useChinaGCJ02` automatically re-runs `.task(id: geocodeTaskID)`!
                         }
                     }
                 }
