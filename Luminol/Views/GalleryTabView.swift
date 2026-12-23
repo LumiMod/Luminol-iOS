@@ -223,7 +223,7 @@ struct GalleryTabView: View {
             Section(lang.t("Direct Connect", "手动 / 热点直连")) {
                 HStack {
                     TextField("192.168.54.1", text: $store.manualHost)
-                        .keyboardType(.decimalPad)
+                        .keyboardType(.numbersAndPunctuation)
                         .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled()
                     Button(lang.t("Connect", "连接")) {

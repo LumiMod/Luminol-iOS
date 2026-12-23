@@ -61,10 +61,14 @@ final class GalleryStore: ObservableObject {
     private var thumbFlushTask: Task<Void, Never>?
     private var isFetchingThumbBatch = false
 
-    // Active viewer stream & discovery loop
+    // Active viewer stream, download & discovery loop
     private var activePreviewTask: Task<Void, Never>?
     private var activeViewerKey: String?
+    private var isPrefetchingPreview = false
     private var viewerGeneration: UInt64 = 0
+    private var connectGeneration: UInt64 = 0
+    private var downloadJobTask: Task<Void, Never>?
+    private var isDiscovering = false
     private var autoDiscoveryTask: Task<Void, Never>?
     private var memWarnObserver: NSObjectProtocol?
 
@@ -77,6 +81,12 @@ final class GalleryStore: ObservableObject {
         }
         refreshCacheSize()
 
+        client.onUnexpectedDisconnect = { [weak self] in
+            Task { @MainActor in
+                self?.handleUnexpectedDisconnect()
+            }
+        }
+
         memWarnObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -86,6 +96,20 @@ final class GalleryStore: ObservableObject {
                 self?.handleMemoryWarning()
             }
         }
+    }
+
+    private func handleUnexpectedDisconnect() {
+        guard connectionState.isConnected else { return }
+        catalogGeneration &+= 1
+        activePreviewTask?.cancel()
+        downloadJobTask?.cancel()
+        thumbFlushTask?.cancel()
+        thumbFlushTask = nil
+        pendingThumbKeys.removeAll()
+        pendingThumbKeySet.removeAll()
+        streamingKey = nil
+        isPrefetchingPreview = false
+        connectionState = .disconnected
     }
 
     private func handleMemoryWarning() {
@@ -146,6 +170,8 @@ final class GalleryStore: ObservableObject {
     // MARK: - Discovery & Connection
 
     func discoverCameras(silent: Bool = false) {
+        guard !isDiscovering else { return }
+        isDiscovering = true
         let wasConnected = connectionState.isConnected
         if !wasConnected && !silent { connectionState = .discovering }
         let extra = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -153,6 +179,7 @@ final class GalleryStore: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let found = BUDPReceiver.discoverCameras(extraHosts: extra.isEmpty ? [] : [extra], timeoutSec: 1.2)
             await MainActor.run {
+                self.isDiscovering = false
                 if !found.isEmpty || !silent {
                     self.discoveredCameras = found
                 }
@@ -186,11 +213,17 @@ final class GalleryStore: ObservableObject {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         manualHost = trimmed
+        connectGeneration &+= 1
+        let gen = connectGeneration
         connectionState = .connecting(trimmed)
 
         Task {
             do {
                 let info = try await client.connect(host: trimmed, port: port, preferHighSpeed: preferHighSpeed)
+                guard connectGeneration == gen else {
+                    await client.disconnect()
+                    return
+                }
                 connectionState = .connected(
                     host: trimmed,
                     model: info.model.isEmpty ? "LUMIX DC-S5" : info.model,
@@ -199,20 +232,24 @@ final class GalleryStore: ObservableObject {
                 )
                 await reloadCatalog(forceRescan: false)
             } catch {
+                guard connectGeneration == gen else { return }
                 connectionState = .failed(error.localizedDescription)
             }
         }
     }
 
     func disconnect() {
+        connectGeneration &+= 1
         catalogGeneration &+= 1
         activePreviewTask?.cancel()
+        downloadJobTask?.cancel()
         thumbFlushTask?.cancel()
         thumbFlushTask = nil
         pendingThumbKeys.removeAll()
         pendingThumbKeySet.removeAll()
         activeViewerKey = nil
         streamingKey = nil
+        isPrefetchingPreview = false
         previewImages.removeAll()
 
         Task {
@@ -257,12 +294,19 @@ final class GalleryStore: ObservableObject {
         do {
             let fetched = try await client.listItems(slot: .all, forceRescan: forceRescan)
             guard catalogGeneration == gen else { return }
-            self.items = fetched
+            // Globally merge-sort SD1 + SD2 newest-first so date sections & viewer swipe order match 1:1
+            let sorted = fetched.sorted { a, b in
+                if a.captureDate != b.captureDate { return a.captureDate > b.captureDate }
+                if a.dirName != b.dirName { return a.dirName > b.dirName }
+                if a.stem != b.stem { return a.stem > b.stem }
+                return a.slotIndex < b.slotIndex
+            }
+            self.items = sorted
             if !hasBothSlots { slotFilter = .all }
 
             // Warm first viewport of cached thumbs & metadata off-main (keyed by stable cacheKey),
             // and immediately queue any newly captured top items that aren't cached yet!
-            let sample = Array(fetched.prefix(36))
+            let sample = Array(sorted.prefix(36))
             Task.detached(priority: .userInitiated) {
                 var warmThumbs: [(String, UIImage)] = []
                 var warmMeta: [String: PhotoExifMetadata] = [:]
@@ -275,12 +319,14 @@ final class GalleryStore: ObservableObject {
                         warmMeta[key] = m
                     }
                 }
+                let finalThumbs = warmThumbs
+                let finalMeta = warmMeta
                 await MainActor.run {
                     guard self.catalogGeneration == gen else { return }
-                    for (key, img) in warmThumbs where self.thumbnails[key] == nil {
+                    for (key, img) in finalThumbs where self.thumbnails[key] == nil {
                         self.putThumbnail(img, for: key)
                     }
-                    for (k, v) in warmMeta where self.metadataByKey[k] == nil {
+                    for (k, v) in finalMeta where self.metadataByKey[k] == nil {
                         self.metadataByKey[k] = v
                     }
                     // Ensure newly shot top photos fetch their thumbnails immediately
@@ -324,7 +370,12 @@ final class GalleryStore: ObservableObject {
                 self.pendingThumbKeys.append(key)
                 if self.thumbFlushTask == nil {
                     self.thumbFlushTask = Task {
-                        try? await Task.sleep(nanoseconds: 25_000_000)
+                        do {
+                            try await Task.sleep(nanoseconds: 25_000_000)
+                        } catch {
+                            return
+                        }
+                        guard !Task.isCancelled else { return }
                         self.thumbFlushTask = nil
                         await self.flushPendingThumbnailBatches()
                     }
@@ -373,14 +424,17 @@ final class GalleryStore: ObservableObject {
                         putThumbnail(img, for: key)
                     }
                 }
-                refreshCacheSize()
             } catch {
-                // Re-queue failed keys if viewer preempted the batch (and catalog didn't change)
-                if activeViewerKey != nil && catalogGeneration == gen {
+                // Re-queue failed keys if batch was cancelled (e.g., viewer preempted it)
+                if catalogGeneration == gen && client.isConnected {
                     for k in batchKeys where thumbnails[k] == nil && !pendingThumbKeySet.contains(k) {
                         pendingThumbKeySet.insert(k)
                         pendingThumbKeys.append(k)
                     }
+                }
+                if activeViewerKey == nil && client.isConnected && !pendingThumbKeys.isEmpty {
+                    // Viewer already closed while preempted batch was unwinding: continue cleanly
+                    continue
                 }
                 break
             }
@@ -396,10 +450,11 @@ final class GalleryStore: ObservableObject {
         activeViewerKey = itemKey
         activePreviewTask?.cancel()
 
-        // Immediately preempt any running grid thumbnail batch or previous photo preview!
-        if isFetchingThumbBatch || streamingKey != nil {
+        // Immediately preempt any running grid thumbnail batch, previous photo preview, or neighbor prefetch!
+        if isFetchingThumbBatch || streamingKey != nil || isPrefetchingPreview {
             client.cancelActiveTransfer()
             streamingKey = nil
+            isPrefetchingPreview = false
         }
 
         // Strict sliding-window memory cap: keep ONLY [prev, current, next] in RAM!
@@ -454,6 +509,8 @@ final class GalleryStore: ObservableObject {
                 if let cachedNb {
                     previewImages[nbKey] = cachedNb
                 } else {
+                    isPrefetchingPreview = true
+                    defer { isPrefetchingPreview = false }
                     await streamPreviewInternal(for: nb, generation: gen, isPrefetch: true)
                 }
             }
@@ -465,9 +522,10 @@ final class GalleryStore: ObservableObject {
         activeViewerKey = nil
         activePreviewTask?.cancel()
         activePreviewTask = nil
-        if streamingKey != nil {
+        if streamingKey != nil || isPrefetchingPreview {
             client.cancelActiveTransfer()
             streamingKey = nil
+            isPrefetchingPreview = false
         }
         // Release decoded full-screen preview bitmaps immediately when closing viewer
         previewImages.removeAll(keepingCapacity: false)
@@ -486,7 +544,7 @@ final class GalleryStore: ObservableObject {
         let decoder = StreamingImageDecoder(maxPixelSize: 1800)
 
         // Coalescing guard: if decodeQueue is still decoding an earlier chunk, drop intermediate frames
-        final class DecodeGate {
+        final class DecodeGate: @unchecked Sendable {
             let lock = NSLock()
             var busy = false
             func tryEnter() -> Bool {
@@ -564,7 +622,6 @@ final class GalleryStore: ObservableObject {
                 streamingKey = nil
                 streamingProgress = 1.0
             }
-            refreshCacheSize()
         } catch {
             if !isPrefetch && viewerGeneration == gen && activeViewerKey == key {
                 streamingKey = nil
@@ -609,14 +666,24 @@ final class GalleryStore: ObservableObject {
     // MARK: - Full-Res Download to iOS Photos Library
 
     func downloadAndSave(items toDownload: [CameraPhotoItem], preferRAW: Bool, lang: AppLanguage) {
-        guard client.isConnected, downloadTask == nil, !toDownload.isEmpty else { return }
+        guard client.isConnected, downloadJobTask == nil, !toDownload.isEmpty else { return }
         activePreviewTask?.cancel()
-        if streamingKey != nil {
+        if streamingKey != nil || isPrefetchingPreview || isFetchingThumbBatch {
             client.cancelActiveTransfer()
             streamingKey = nil
+            isPrefetchingPreview = false
         }
 
-        Task {
+        downloadJobTask = Task {
+            defer {
+                self.downloadTask = nil
+                self.downloadJobTask = nil
+                if let curKey = self.activeViewerKey, self.previewImages[curKey] == nil,
+                   let curItem = self.items.first(where: { $0.cacheKey == curKey }) {
+                    self.openViewerItem(curItem, in: self.filteredItems)
+                }
+            }
+
             let rwAuth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             let canUseAlbum = (rwAuth == .authorized || rwAuth == .limited)
             var canAddPhotos = canUseAlbum
@@ -631,9 +698,15 @@ final class GalleryStore: ObservableObject {
 
             let targetAlbum: PHAssetCollection? = canUseAlbum ? await ensureLuminolAlbum() : nil
 
+            let batchDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LuminolDL-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: batchDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: batchDir) }
+
             var savedCount = 0
             var savedIntoAlbum = false
             for (idx, item) in toDownload.enumerated() {
+                guard !Task.isCancelled else { break }
                 let kind: GalleryProtocol.AssetKind
                 let fileName: String
                 let expectedBytes: Int
@@ -647,7 +720,8 @@ final class GalleryStore: ObservableObject {
                     expectedBytes = Int(item.rawSize)
                 } else {
                     kind = .fullJPG
-                    fileName = item.primaryFileName
+                    // Force .JPG extension when saving embedded JPEG from a RAW-only .RW2
+                    fileName = item.mediaType.hasJPEG ? item.primaryFileName : "\(item.stem).JPG"
                     expectedBytes = Int(item.jpgSize > 0 ? item.jpgSize : item.rawSize)
                 }
 
@@ -660,14 +734,19 @@ final class GalleryStore: ObservableObject {
                     batchTotal: toDownload.count
                 )
 
+                let tmpURL = batchDir.appendingPathComponent(fileName)
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+
                 do {
-                    let (data, speed) = try await client.streamAsset(
+                    // Stream directly to disk so 4K videos & 96MP RAWs use constant ~1 MB RAM
+                    let speed = try await client.streamAssetToFile(
                         objID: item.objID,
                         kind: kind,
-                        emitPrefixData: false,
-                        onStreamUpdate: { [weak self] _, received, total, mbps in
+                        destinationURL: tmpURL,
+                        onProgress: { [weak self] received, total, mbps in
                             Task { @MainActor in
-                                self?.downloadTask = GalleryDownloadTaskState(
+                                guard let self, self.downloadJobTask != nil else { return }
+                                self.downloadTask = GalleryDownloadTaskState(
                                     fileName: fileName,
                                     receivedBytes: received,
                                     totalBytes: total,
@@ -675,15 +754,11 @@ final class GalleryStore: ObservableObject {
                                     batchIndex: idx + 1,
                                     batchTotal: toDownload.count
                                 )
-                                if mbps > 0 { self?.lastSpeedMBps = mbps }
+                                if mbps > 0 { self.lastSpeedMBps = mbps }
                             }
                         }
                     )
                     if speed > 0 { lastSpeedMBps = speed }
-
-                    let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-                    try data.write(to: tmpURL, options: .atomic)
-                    defer { try? FileManager.default.removeItem(at: tmpURL) }
 
                     let addedToAlbum = try await saveFileToPhotoLibrary(
                         url: tmpURL,
@@ -694,12 +769,13 @@ final class GalleryStore: ObservableObject {
                     savedKeys.insert(item.cacheKey)
                     savedCount += 1
                 } catch {
+                    if case GalleryClientError.cancelled = error { break }
+                    if case BUDPError.cancelled = error { break }
                     showBanner("\(fileName): \(error.localizedDescription)")
                     break
                 }
             }
 
-            downloadTask = nil
             if savedCount > 0 {
                 let speedStr = String(format: "%.1f MB/s", lastSpeedMBps)
                 if savedIntoAlbum {
@@ -718,30 +794,57 @@ final class GalleryStore: ObservableObject {
     }
 
     func cancelDownload() {
+        downloadJobTask?.cancel()
         client.cancelActiveTransfer()
-        downloadTask = nil
     }
 
     func prepareShareFile(for item: CameraPhotoItem) async -> URL? {
+        let shareDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminolShare-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+
+        if item.mediaType.isVideo {
+            guard client.isConnected else {
+                try? FileManager.default.removeItem(at: shareDir)
+                return nil
+            }
+            let dst = shareDir.appendingPathComponent(item.primaryFileName)
+            do {
+                _ = try await client.streamAssetToFile(
+                    objID: item.objID,
+                    kind: .fullRAW,
+                    destinationURL: dst,
+                    onProgress: { _, _, _ in }
+                )
+                return dst
+            } catch {
+                try? FileManager.default.removeItem(at: shareDir)
+                return nil
+            }
+        }
+
+        // Photo share always produces a JPEG file (use .JPG extension even for RAW-only items)
+        let shareName = item.mediaType.hasJPEG ? item.primaryFileName : "\(item.stem).JPG"
+        let dst = shareDir.appendingPathComponent(shareName)
         if let cachedURL = cache.previewDataURL(for: item.cacheKey) {
-            let dst = FileManager.default.temporaryDirectory.appendingPathComponent(item.primaryFileName)
-            try? FileManager.default.removeItem(at: dst)
             if (try? FileManager.default.copyItem(at: cachedURL, to: dst)) != nil {
                 return dst
             }
         }
-        guard client.isConnected else { return nil }
+        guard client.isConnected else {
+            try? FileManager.default.removeItem(at: shareDir)
+            return nil
+        }
         do {
-            let (data, _) = try await client.streamAsset(
+            _ = try await client.streamAssetToFile(
                 objID: item.objID,
                 kind: item.mediaType.hasJPEG ? .fullJPG : .preview,
-                emitPrefixData: false,
-                onStreamUpdate: { _, _, _, _ in }
+                destinationURL: dst,
+                onProgress: { _, _, _ in }
             )
-            let dst = FileManager.default.temporaryDirectory.appendingPathComponent(item.primaryFileName)
-            try data.write(to: dst, options: .atomic)
             return dst
         } catch {
+            try? FileManager.default.removeItem(at: shareDir)
             return nil
         }
     }
@@ -756,12 +859,18 @@ final class GalleryStore: ObservableObject {
     }
 
     func clearCache() {
-        cache.clearAll()
         thumbnails.removeAll()
         thumbLRUOrder.removeAll()
         previewImages.removeAll()
         metadataByKey.removeAll()
         cacheSizeBytes = 0
+        cache.clearAll { [weak self] in
+            self?.refreshCacheSize()
+        }
+    }
+
+    func notifyBanner(_ msg: String) {
+        showBanner(msg)
     }
 
     private func showBanner(_ msg: String) {

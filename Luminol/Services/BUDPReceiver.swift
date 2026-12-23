@@ -93,7 +93,8 @@ enum BUDPError: LocalizedError {
 /// High-throughput POSIX UDP receiver speaking Luminol `S5NetSvc v3` BUDP (~8.5 MiB/s lossless).
 /// Uses a single bound IPv4 UDP socket with 4 MiB SO_RCVBUF and WMM AC_VI (IP_TOS = 0xA0)
 /// so SACK packets always originate from the exact `(localIP, localPort)` expected by `s5netd`.
-final class BUDPReceiver {
+final class BUDPReceiver: @unchecked Sendable {
+    private let fdLock = NSLock()
     private var fd: Int32 = -1
     private(set) var localPort: UInt16 = 0
     private var cancelFlag = false
@@ -148,11 +149,21 @@ final class BUDPReceiver {
     }
 
     func close() {
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
-        }
+        fdLock.lock()
+        let cur = fd
+        fd = -1
         localPort = 0
+        fdLock.unlock()
+        if cur >= 0 {
+            Darwin.close(cur)
+        }
+    }
+
+    private func currentFD() -> Int32 {
+        fdLock.lock()
+        let v = fd
+        fdLock.unlock()
+        return v
     }
 
     func resetCancel() {
@@ -175,7 +186,7 @@ final class BUDPReceiver {
         cancelFlag = true
         cancelLock.unlock()
 
-        guard fd >= 0, xferID != 0, cameraBUDPPort != 0,
+        guard currentFD() >= 0, xferID != 0, cameraBUDPPort != 0,
               let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else { return }
         // Send cancel-SACK for both current xferID and next pipelined chunk (xferID + 1)
         // in case DC-S5 already rolled over right before CMD_CANCEL arrived on TCP.
@@ -189,7 +200,7 @@ final class BUDPReceiver {
 
     /// Warm ARP & iOS local network route with a 4-byte UDP punch packet.
     func sendPunch(cameraHost: String, cameraBUDPPort: UInt16) {
-        guard fd >= 0, cameraBUDPPort != 0,
+        guard currentFD() >= 0, cameraBUDPPort != 0,
               let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else { return }
         var d = Data(capacity: 4)
         GalleryProtocol.appendLE(UInt32(0x4750_474C), to: &d) // "LGPG"
@@ -198,10 +209,11 @@ final class BUDPReceiver {
 
     /// Drain stale datagrams before starting a new transfer.
     func drainStale() {
-        guard fd >= 0 else { return }
+        let s = currentFD()
+        guard s >= 0 else { return }
         var scratch = [UInt8](repeating: 0, count: 1600)
         for _ in 0..<64 {
-            let n = Darwin.recv(fd, &scratch, scratch.count, 0)
+            let n = Darwin.recv(s, &scratch, scratch.count, 0)
             if n <= 0 { break }
         }
     }
@@ -218,7 +230,7 @@ final class BUDPReceiver {
         progressStepBytes: Int = 48 * 1024,
         onContiguous: ((_ blockData: Data, _ contiguousLen: Int) -> Void)? = nil
     ) throws -> (Data, BUDPReceiveStats) {
-        guard fd >= 0 else { throw BUDPError.socketCreateFailed(EBADF) }
+        guard currentFD() >= 0 else { throw BUDPError.socketCreateFailed(EBADF) }
         guard let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else {
             throw BUDPError.invalidAddress(cameraHost)
         }
@@ -250,11 +262,21 @@ final class BUDPReceiver {
 
             // Batch-drain available UDP datagrams without syscalling poll between packets
             var drained = 0
+            var fatalErrno: Int32 = 0
+            let curFD = currentFD()
+            guard curFD >= 0 else { throw BUDPError.socketCreateFailed(EBADF) }
             out.withUnsafeMutableBytes { outRaw in
                 guard let outPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 while drained < 64 && !win.isComplete {
-                    let nr = Darwin.recv(fd, &pktBuf, pktBuf.count, 0)
-                    if nr <= 0 { break }
+                    let nr = Darwin.recv(curFD, &pktBuf, pktBuf.count, 0)
+                    if nr < 0 {
+                        let e = errno
+                        if e != EAGAIN && e != EWOULDBLOCK && e != EINTR {
+                            fatalErrno = e
+                        }
+                        break
+                    }
+                    if nr == 0 { break }
                     drained += 1
                     guard nr > hdrSz else { continue }
 
@@ -281,6 +303,10 @@ final class BUDPReceiver {
                         lastIO = CFAbsoluteTimeGetCurrent()
                     }
                 }
+            }
+
+            if fatalErrno != 0 {
+                throw BUDPError.socketCreateFailed(fatalErrno)
             }
 
             let tNow = CFAbsoluteTimeGetCurrent()
@@ -312,8 +338,16 @@ final class BUDPReceiver {
             }
 
             if drained == 0 {
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                _ = Darwin.poll(&pfd, 1, 4) // 4 ms poll wake for responsive SACK & cancel
+                let s = currentFD()
+                guard s >= 0 else { throw BUDPError.socketCreateFailed(EBADF) }
+                var pfd = pollfd(fd: s, events: Int16(POLLIN), revents: 0)
+                let pr = Darwin.poll(&pfd, 1, 4) // 4 ms poll wake for responsive SACK & cancel
+                if pr < 0 && errno != EINTR {
+                    throw BUDPError.socketCreateFailed(errno)
+                }
+                if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 {
+                    throw BUDPError.socketCreateFailed(EBADF)
+                }
             }
         }
 
@@ -328,12 +362,16 @@ final class BUDPReceiver {
     }
 
     private func sendRaw(_ data: Data, to addr: sockaddr_in) {
+        fdLock.lock()
+        let s = fd
+        defer { fdLock.unlock() }
+        guard s >= 0 else { return }
         var dst = addr
         data.withUnsafeBytes { raw in
             guard let ptr = raw.baseAddress else { return }
             _ = withUnsafePointer(to: &dst) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.sendto(fd, ptr, data.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    Darwin.sendto(s, ptr, data.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }

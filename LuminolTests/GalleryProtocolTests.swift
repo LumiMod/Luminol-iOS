@@ -159,8 +159,11 @@ final class GalleryProtocolTests: XCTestCase {
         XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 39.9042, longitude: 116.4074))) // Beijing
         XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 30.5728, longitude: 104.0668))) // Chengdu
         XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 18.2528, longitude: 109.5119))) // Sanya
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 22.5431, longitude: 114.0579))) // Shenzhen
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 22.2710, longitude: 113.5767))) // Zhuhai
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 38.9140, longitude: 121.6147))) // Dalian
 
-        // Overseas & nearby neighbors + HK/Taiwan MUST NOT be shifted!
+        // Overseas & nearby neighbors + HK/Macau/Taiwan MUST NOT be shifted!
         let overseas: [(String, Double, Double)] = [
             ("Tokyo",    35.6762, 139.6503),
             ("Fukuoka",  33.5902, 130.4017),
@@ -169,6 +172,7 @@ final class GalleryProtocolTests: XCTestCase {
             ("Hanoi",    21.0278, 105.8342),
             ("Taipei",   25.0330, 121.5654),
             ("HongKong", 22.3193, 114.1694),
+            ("Macau",    22.1987, 113.5439),
             ("NewYork",  40.7128, -74.0060),
         ]
         for (name, lat, lon) in overseas {
@@ -178,5 +182,10 @@ final class GalleryProtocolTests: XCTestCase {
             XCTAssertEqual(out.latitude, lat, accuracy: 1e-9, "\(name) lat shifted")
             XCTAssertEqual(out.longitude, lon, accuracy: 1e-9, "\(name) lon shifted")
         }
+
+        // Forced GCJ-02 (when CLPlacemark isoCountryCode == "CN" or user toggles manually) must always transform
+        let forced = GeoCoordinateTransform.wgs84ToGCJ02(CLLocationCoordinate2D(latitude: 22.50, longitude: 114.05), force: true)
+        XCTAssertNotEqual(forced.latitude, 22.50, accuracy: 1e-4)
+        XCTAssertNotEqual(forced.longitude, 114.05, accuracy: 1e-4)
     }
 }

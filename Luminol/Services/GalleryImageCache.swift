@@ -6,7 +6,7 @@ import CoreLocation
 /// Memory-safe incremental JPEG decoder backed by `CGImageSourceCreateIncremental`.
 /// Always decodes downsampled (max ~1800 px) inside `autoreleasepool` so 24 MP camera JPEGs
 /// never allocate 96 MB full-res RGBA bitmaps during streaming preview!
-final class StreamingImageDecoder {
+final class StreamingImageDecoder: @unchecked Sendable {
     private let source: CGImageSource
     private let maxPixelSize: Int
 
@@ -99,7 +99,7 @@ final class StreamingImageDecoder {
 ///   - L1 RAM (`NSCache`): Tight memory caps (24 MB thumbs + 40 MB previews) + auto purge on memory warning
 ///   - L2 Persistent Disk (`Caches/LuminolGallery/`): Raw JPEG thumbnails, previews & JSON EXIF (512 MB LRU)
 ///   - Built-in `ImageIO` EXIF + GPS extractor to enrich camera metadata once JPEG bytes arrive.
-final class GalleryImageCache {
+final class GalleryImageCache: @unchecked Sendable {
     static let shared = GalleryImageCache()
 
     private let thumbMem = NSCache<NSString, UIImage>()
@@ -112,6 +112,7 @@ final class GalleryImageCache {
     private let previewsDir: URL
     private let metaDir: URL
     private let maxDiskBytes: Int64 = 512 * 1024 * 1024 // 512 MB
+    private var previewWritesSinceTrim: Int = 0
     private var memWarnObserver: NSObjectProtocol?
 
     private final class BoxedExif: NSObject {
@@ -204,7 +205,7 @@ final class GalleryImageCache {
         let url = previewsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
         ioQueue.async { [weak self] in
             try? data.write(to: url, options: .atomic)
-            self?.trimDiskCacheIfNeeded()
+            self?.maybeTrimDiskCache()
         }
         return img
     }
@@ -216,7 +217,7 @@ final class GalleryImageCache {
         let url = previewsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
         ioQueue.async { [weak self] in
             try? data.write(to: url, options: .atomic)
-            self?.trimDiskCacheIfNeeded()
+            self?.maybeTrimDiskCache()
         }
     }
 
@@ -260,14 +261,27 @@ final class GalleryImageCache {
         return total
     }
 
-    func clearAll() {
+    func clearAll(completion: (() -> Void)? = nil) {
         thumbMem.removeAllObjects()
         previewMem.removeAllObjects()
         metaMem.removeAllObjects()
-        for dir in [thumbsDir, previewsDir, metaDir] {
-            try? FileManager.default.removeItem(at: dir)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dirs = [thumbsDir, previewsDir, metaDir]
+        ioQueue.async {
+            for dir in dirs {
+                try? FileManager.default.removeItem(at: dir)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            if let completion {
+                DispatchQueue.main.async(execute: completion)
+            }
         }
+    }
+
+    private func maybeTrimDiskCache() {
+        previewWritesSinceTrim += 1
+        guard previewWritesSinceTrim >= 10 else { return }
+        previewWritesSinceTrim = 0
+        trimDiskCacheIfNeeded()
     }
 
     private func trimDiskCacheIfNeeded() {
