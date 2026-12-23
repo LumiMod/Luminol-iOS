@@ -617,13 +617,22 @@ final class GalleryStore: ObservableObject {
         }
 
         Task {
-            let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard auth == .authorized || auth == .limited else {
+            let rwAuth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            let canUseAlbum = (rwAuth == .authorized || rwAuth == .limited)
+            var canAddPhotos = canUseAlbum
+            if !canAddPhotos {
+                let addAuth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                canAddPhotos = (addAuth == .authorized || addAuth == .limited)
+            }
+            guard canAddPhotos else {
                 showBanner(lang.t("Photos access denied. Enable in iOS Settings.", "未授予相册写入权限，请在系统设置中开启。"))
                 return
             }
 
+            let targetAlbum: PHAssetCollection? = canUseAlbum ? await ensureLuminolAlbum() : nil
+
             var savedCount = 0
+            var savedIntoAlbum = false
             for (idx, item) in toDownload.enumerated() {
                 let kind: GalleryProtocol.AssetKind
                 let fileName: String
@@ -676,7 +685,12 @@ final class GalleryStore: ObservableObject {
                     try data.write(to: tmpURL, options: .atomic)
                     defer { try? FileManager.default.removeItem(at: tmpURL) }
 
-                    try await saveFileToPhotoLibrary(url: tmpURL, isVideo: item.mediaType.isVideo)
+                    let addedToAlbum = try await saveFileToPhotoLibrary(
+                        url: tmpURL,
+                        isVideo: item.mediaType.isVideo,
+                        album: targetAlbum
+                    )
+                    if addedToAlbum { savedIntoAlbum = true }
                     savedKeys.insert(item.cacheKey)
                     savedCount += 1
                 } catch {
@@ -688,10 +702,17 @@ final class GalleryStore: ObservableObject {
             downloadTask = nil
             if savedCount > 0 {
                 let speedStr = String(format: "%.1f MB/s", lastSpeedMBps)
-                showBanner(lang.t(
-                    "Saved \(savedCount) item(s) to Photos (\(speedStr))",
-                    "已保存 \(savedCount) 张到系统相册 (\(speedStr))"
-                ))
+                if savedIntoAlbum {
+                    showBanner(lang.t(
+                        "Saved \(savedCount) item(s) to \"\(Self.photosAlbumTitle)\" album (\(speedStr))",
+                        "已保存 \(savedCount) 张到「\(Self.photosAlbumTitle)」相簿 (\(speedStr))"
+                    ))
+                } else {
+                    showBanner(lang.t(
+                        "Saved \(savedCount) item(s) to Photos (\(speedStr))",
+                        "已保存 \(savedCount) 张到系统相册 (\(speedStr))"
+                    ))
+                }
             }
         }
     }
@@ -751,12 +772,73 @@ final class GalleryStore: ObservableObject {
         }
     }
 
-    private func saveFileToPhotoLibrary(url: URL, isVideo: Bool) async throws {
+    private static let photosAlbumTitle = "Luminol"
+
+    private func fetchLuminolAlbum() -> PHAssetCollection? {
+        let opts = PHFetchOptions()
+        opts.predicate = NSPredicate(format: "title = %@", Self.photosAlbumTitle)
+        return PHAssetCollection.fetchAssetCollections(
+            with: .album,
+            subtype: .albumRegular,
+            options: opts
+        ).firstObject
+    }
+
+    private func ensureLuminolAlbum() async -> PHAssetCollection? {
+        if let existing = fetchLuminolAlbum() {
+            return existing
+        }
+        var createdID: String?
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(
+                    withTitle: Self.photosAlbumTitle
+                )
+                createdID = req.placeholderForCreatedAssetCollection.localIdentifier
+            }
+        } catch {
+            return nil
+        }
+        if let createdID {
+            return PHAssetCollection.fetchAssetCollections(
+                withLocalIdentifiers: [createdID],
+                options: nil
+            ).firstObject ?? fetchLuminolAlbum()
+        }
+        return fetchLuminolAlbum()
+    }
+
+    /// Saves the untouched original media file to Photos (preserving EXIF capture date & WGS-84 GPS)
+    /// and appends it to the custom `"Luminol"` album so newly downloaded items appear at the end.
+    /// Returns `true` if the asset was also added to the custom album.
+    private func saveFileToPhotoLibrary(
+        url: URL,
+        isVideo: Bool,
+        album: PHAssetCollection?
+    ) async throws -> Bool {
+        if let album {
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    let req = PHAssetCreationRequest.forAsset()
+                    let opts = PHAssetResourceCreationOptions()
+                    opts.shouldMoveFile = false
+                    req.addResource(with: isVideo ? .video : .photo, fileURL: url, options: opts)
+                    if let placeholder = req.placeholderForCreatedAsset,
+                       let albumReq = PHAssetCollectionChangeRequest(for: album) {
+                        albumReq.addAssets([placeholder] as NSFastEnumeration)
+                    }
+                }
+                return true
+            } catch {
+                // Fallback if the custom album was deleted or restricted under Limited Photos access
+            }
+        }
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetCreationRequest.forAsset()
             let opts = PHAssetResourceCreationOptions()
             opts.shouldMoveFile = false
             req.addResource(with: isVideo ? .video : .photo, fileURL: url, options: opts)
         }
+        return false
     }
 }

@@ -1,3 +1,6 @@
 "NSBluetoothAlwaysUsageDescription" = "Luminol connects to your LUMIX DC-S5 over Bluetooth Low Energy to sync GPS coordinates and camera time, including while locked in the background.";
 "NSLocationAlwaysAndWhenInUseUsageDescription" = "Luminol reads your GPS location only while connected to your camera so photos taken with the phone locked receive accurate EXIF coordinates.";
 "NSLocationWhenInUseUsageDescription" = "Luminol uses your GPS location to geotag photos on your connected LUMIX DC-S5 camera.";
+"NSLocalNetworkUsageDescription" = "Luminol connects to your LUMIX DC-S5 over local Wi-Fi (TCP & high-speed BUDP) to preview and download photos from your camera.";
+"NSPhotoLibraryAddUsageDescription" = "Luminol saves downloaded camera photos (JPEG, RAW & video) to your iPhone Photo Library.";
+"NSPhotoLibraryUsageDescription" = "Luminol saves downloaded camera photos and organizes them into a \"Luminol\" album in your iPhone Photo Library.";
