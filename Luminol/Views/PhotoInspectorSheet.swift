@@ -1,0 +1,341 @@
+import SwiftUI
+import MapKit
+import CoreLocation
+import UIKit
+
+/// Detailed photo EXIF parameters + interactive Apple Maps GPS location inspector.
+struct PhotoInspectorSheet: View {
+    let item: CameraPhotoItem
+    let metadata: PhotoExifMetadata?
+    let lang: AppLanguage
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var placeName: String? = nil
+    @State private var copiedCoords = false
+    @State private var satelliteMap = false
+    @State private var mapRegion: MKCoordinateRegion = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 35.6762, longitude: 139.6503),
+        span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
+    )
+
+    private static let dateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                exposureStripSection
+                locationMapSection
+                cameraAndLensSection
+                shootingDetailsSection
+                fileDetailsSection
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(item.primaryFileName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(lang.t("Done", "完成")) { dismiss() }
+                }
+            }
+            .onAppear {
+                if let c = metadata?.coordinate {
+                    mapRegion = MKCoordinateRegion(
+                        center: c,
+                        span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
+                    )
+                    reverseGeocode(c)
+                }
+            }
+        }
+    }
+
+    // MARK: - Exposure Triangle Strip
+
+    private var exposureStripSection: some View {
+        Section(lang.t("Exposure", "曝光参数")) {
+            HStack(spacing: 8) {
+                metricTile(
+                    title: lang.t("Focal", "焦距"),
+                    value: metadata?.focalText ?? "--",
+                    sub: metadata?.focalLength35MM.map { "\($0)mm eq" }
+                )
+                metricTile(
+                    title: lang.t("Aperture", "光圈"),
+                    value: metadata?.apertureText ?? "--",
+                    sub: nil
+                )
+                metricTile(
+                    title: lang.t("Shutter", "快门"),
+                    value: metadata?.shutterText ?? "--",
+                    sub: nil
+                )
+                metricTile(
+                    title: "ISO",
+                    value: metadata?.iso.map { "\($0)" } ?? "--",
+                    sub: metadata?.evBiasText
+                )
+            }
+            .listRowInsets(EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10))
+        }
+    }
+
+    private func metricTile(title: String, value: String, sub: String?) -> some View {
+        VStack(spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            if let sub {
+                Text(sub)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 4)
+        .background(Color.white.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - GPS Location & Apple Map
+
+    private var locationMapSection: some View {
+        Section(lang.t("Location", "拍摄位置")) {
+            if let coord = metadata?.coordinate {
+                VStack(alignment: .leading, spacing: 10) {
+                    ZStack(alignment: .topTrailing) {
+                        InspectorMapView(
+                            coordinate: coord,
+                            title: item.primaryFileName,
+                            isSatellite: satelliteMap
+                        )
+                        .frame(height: 210)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                        Button {
+                            satelliteMap.toggle()
+                        } label: {
+                            Image(systemName: satelliteMap ? "map" : "globe.asia.australia.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(8)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
+                        }
+                        .padding(10)
+                    }
+
+                    if let placeName {
+                        Label(placeName, systemImage: "mappin.and.ellipse")
+                            .font(.subheadline.weight(.medium))
+                    }
+
+                    if let dec = metadata?.decimalCoordinatesText {
+                        LabeledContent(lang.t("Coordinates", "经纬度")) {
+                            Text(dec)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let dms = metadata?.dmsCoordinatesText {
+                        LabeledContent("DMS") {
+                            Text(dms)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let alt = metadata?.altitudeMeters {
+                        LabeledContent(lang.t("Altitude", "海拔")) {
+                            Text(String(format: "%.1f m", alt))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            UIPasteboard.general.string = String(format: "%.6f, %.6f", coord.latitude, coord.longitude)
+                            copiedCoords = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedCoords = false }
+                        } label: {
+                            Label(
+                                copiedCoords ? lang.t("Copied", "已复制") : lang.t("Copy Coords", "复制坐标"),
+                                systemImage: copiedCoords ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            openInAppleMaps(coord: coord, name: placeName ?? item.primaryFileName)
+                        } label: {
+                            Label(lang.t("Apple Maps", "在地图中打开"), systemImage: "arrow.up.right.square")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.vertical, 4)
+            } else {
+                HStack(spacing: 12) {
+                    Image(systemName: "location.slash")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(lang.t("No GPS Coordinates", "无位置信息"))
+                            .font(.subheadline.weight(.medium))
+                        Text(lang.t(
+                            "Enable Luminol BLE GPS Sync while shooting to record location directly in EXIF.",
+                            "拍摄时开启「同步」页的蓝牙 GPS 同步，即可自动将经纬度写入 JPEG/RAW EXIF。"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    // MARK: - Camera & Lens
+
+    private var cameraAndLensSection: some View {
+        Section(lang.t("Camera & Lens", "机身与镜头")) {
+            LabeledContent(lang.t("Camera", "机身")) {
+                Text(metadata?.cameraModel ?? "LUMIX DC-S5")
+                    .foregroundStyle(.secondary)
+            }
+            if let lens = metadata?.lensModel {
+                LabeledContent(lang.t("Lens", "镜头")) {
+                    Text(lens)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+            if let dims = metadata?.dimensionsText {
+                LabeledContent(lang.t("Resolution", "分辨率")) {
+                    Text(dims)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent(lang.t("Captured", "拍摄时间")) {
+                let dt = metadata?.dateTaken ?? Self.dateFmt.string(from: item.captureDate)
+                let tz = metadata?.offsetTime.map { " \($0)" } ?? ""
+                Text(dt + tz)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Shooting Details
+
+    private var shootingDetailsSection: some View {
+        Section(lang.t("Shooting Parameters", "拍摄设置")) {
+            if let prog = metadata?.programLabel(in: lang) {
+                LabeledContent(lang.t("Exposure Mode", "曝光模式"), value: prog)
+            }
+            if let ev = metadata?.evBiasText {
+                LabeledContent(lang.t("Exposure Bias", "曝光补偿"), value: ev)
+            }
+            if let met = metadata?.meteringLabel(in: lang) {
+                LabeledContent(lang.t("Metering", "测光模式"), value: met)
+            }
+            if let wb = metadata?.whiteBalanceLabel(in: lang) {
+                LabeledContent(lang.t("White Balance", "白平衡"), value: wb)
+            }
+            if let fl = metadata?.flashLabel(in: lang) {
+                LabeledContent(lang.t("Flash", "闪光灯"), value: fl)
+            }
+            if let cs = metadata?.colorSpace {
+                LabeledContent(lang.t("Color Space", "色彩空间"), value: cs == 1 ? "sRGB" : "Adobe RGB / Uncal.")
+            }
+        }
+    }
+
+    // MARK: - File Details
+
+    private var fileDetailsSection: some View {
+        Section(lang.t("File Info", "文件信息")) {
+            LabeledContent(lang.t("Card Slot", "存储卡槽"), value: "\(item.slotLabel) · \(item.dirName)")
+            if item.jpgSize > 0 {
+                LabeledContent(item.mediaType.isVideo ? lang.t("Video", "视频") : "JPEG",
+                               value: "\(item.primaryFileName) (\(formatByteCount(item.jpgSize)))")
+            }
+            if item.rawSize > 0 {
+                LabeledContent("RAW", value: "\(item.rawFileName) (\(formatByteCount(item.rawSize)))")
+            }
+        }
+    }
+
+    // MARK: - Geocoding & Apple Maps
+
+    private func reverseGeocode(_ coord: CLLocationCoordinate2D) {
+        let loc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+        CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
+            guard let pm = placemarks?.first else { return }
+            let parts = [pm.locality, pm.subLocality, pm.name].compactMap { $0 }
+            var unique: [String] = []
+            for p in parts where !unique.contains(p) { unique.append(p) }
+            if !unique.isEmpty {
+                DispatchQueue.main.async {
+                    self.placeName = unique.joined(separator: " · ")
+                }
+            }
+        }
+    }
+
+    private func openInAppleMaps(coord: CLLocationCoordinate2D, name: String) {
+        let placemark = MKPlacemark(coordinate: coord)
+        let mapItem = MKMapItem(placemark: placemark)
+        mapItem.name = name
+        mapItem.openInMaps(launchOptions: [
+            MKLaunchOptionsMapCenterKey: NSValue(mkCoordinate: coord),
+            MKLaunchOptionsMapSpanKey: NSValue(mkCoordinateSpan: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01))
+        ])
+    }
+}
+
+/// UIKit `MKMapView` wrapper compatible with iOS 16.0+ supporting satellite toggle & pin annotation.
+private struct InspectorMapView: UIViewRepresentable {
+    let coordinate: CLLocationCoordinate2D
+    let title: String
+    let isSatellite: Bool
+
+    func makeUIView(context: Context) -> MKMapView {
+        let mv = MKMapView()
+        mv.isRotateEnabled = false
+        mv.showsCompass = true
+        mv.showsScale = true
+        let region = MKCoordinateRegion(
+            center: coordinate,
+            span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
+        )
+        mv.setRegion(region, animated: false)
+        let ann = MKPointAnnotation()
+        ann.coordinate = coordinate
+        ann.title = title
+        mv.addAnnotation(ann)
+        return mv
+    }
+
+    func updateUIView(_ mv: MKMapView, context: Context) {
+        mv.mapType = isSatellite ? .hybrid : .standard
+    }
+}

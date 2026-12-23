@@ -14,6 +14,11 @@ struct ContentView: View {
                     Label(lang.t("Sync", "同步"), systemImage: "antenna.radiowaves.left.and.right")
                 }
 
+            GalleryTabView()
+                .tabItem {
+                    Label(lang.t("Gallery", "相册"), systemImage: "photo.on.rectangle.angled")
+                }
+
             SettingsTabView()
                 .tabItem {
                     Label(lang.t("Settings", "设置"), systemImage: "gearshape")
@@ -492,7 +497,9 @@ private struct SyncTabView: View {
 
 private struct SettingsTabView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
+    @ObservedObject private var galleryStore = GalleryStore.shared
     @State private var showForgetConfirm = false
+    @State private var showClearCacheConfirm = false
     @State private var copiedBanner = false
 
     private var lang: AppLanguage { manager.appLanguage }
@@ -501,12 +508,31 @@ private struct SettingsTabView: View {
         NavigationStack {
             List {
                 cameraPermissionsSection
+                galleryCacheSection
                 appearanceLanguageSection
                 developerSection
                 aboutSection
             }
             .listStyle(.insetGrouped)
             .navigationTitle(lang.t("Settings", "设置"))
+            .onAppear {
+                galleryStore.refreshCacheSize()
+            }
+            .confirmationDialog(
+                lang.t("Clear gallery cache?", "清空相册本地缓存？"),
+                isPresented: $showClearCacheConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(lang.t("Clear Cache", "清空缓存"), role: .destructive) {
+                    galleryStore.clearCache()
+                }
+                Button(lang.t("Cancel", "取消"), role: .cancel) {}
+            } message: {
+                Text(lang.t(
+                    "Cached thumbnails, streaming previews, and EXIF metadata will be removed. Photos on your camera are untouched.",
+                    "仅清除手机本地缓存的缩略图、预览图和 EXIF 元数据，不会删除相机 SD 卡内的照片。"
+                ))
+            }
             .confirmationDialog(
                 lang.t("Forget saved camera?", "忘记已保存的相机？"),
                 isPresented: $showForgetConfirm,
@@ -560,6 +586,22 @@ private struct SettingsTabView: View {
         }
     }
 
+    private var galleryCacheSection: some View {
+        Section(lang.t("Gallery Cache", "相册缓存")) {
+            LabeledContent(lang.t("Cached Previews & Thumbs", "本地缩略图与预览缓存")) {
+                Text(formatByteCount(UInt32(min(Int64(UInt32.max), max(0, galleryStore.cacheSizeBytes)))))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            Button(role: .destructive) {
+                showClearCacheConfirm = true
+            } label: {
+                Label(lang.t("Clear Gallery Cache", "清空相册缓存"), systemImage: "trash")
+            }
+            .disabled(galleryStore.cacheSizeBytes == 0)
+        }
+    }
+
     private var appearanceLanguageSection: some View {
         Section(lang.t("Language", "语言")) {
             Picker(lang.t("App Language", "界面语言"), selection: $manager.appLanguage) {
@@ -601,7 +643,7 @@ private struct SettingsTabView: View {
     private var aboutSection: some View {
         Section(lang.t("About", "关于")) {
             LabeledContent(lang.t("Version", "版本"), value: "1.0")
-            LabeledContent(lang.t("Protocol", "协议"), value: "BLE GATT v1 · DC-S5")
+            LabeledContent(lang.t("Protocol", "协议"), value: "BLE GATT v1 · BUDP Gallery v1")
         }
     }
 }
