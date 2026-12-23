@@ -149,21 +149,34 @@ final class GalleryProtocolTests: XCTestCase {
     }
 
     func testWGS84ToGCJ02ChinaMapCorrection() {
-        // Shanghai WGS-84 -> GCJ-02 shifts ~450-500m (dLat ~ -0.0019, dLon ~ +0.0045)
+        // Mainland China (Shanghai, Beijing, Chengdu) -> GCJ-02 correction applied
         let sh = CLLocationCoordinate2D(latitude: 31.1011944, longitude: 121.5153528)
         XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(sh))
         let gcj = GeoCoordinateTransform.wgs84ToGCJ02(sh)
         XCTAssertEqual(gcj.latitude, 31.09928, accuracy: 0.0005)
         XCTAssertEqual(gcj.longitude, 121.51984, accuracy: 0.0005)
 
-        // Overseas (Tokyo) & HK/Taiwan must NOT be shifted
-        let tokyo = CLLocationCoordinate2D(latitude: 35.6762, longitude: 139.6503)
-        XCTAssertFalse(GeoCoordinateTransform.isInMainlandChina(tokyo))
-        let tokyoOut = GeoCoordinateTransform.wgs84ToGCJ02(tokyo)
-        XCTAssertEqual(tokyoOut.latitude, tokyo.latitude, accuracy: 1e-9)
-        XCTAssertEqual(tokyoOut.longitude, tokyo.longitude, accuracy: 1e-9)
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 39.9042, longitude: 116.4074))) // Beijing
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 30.5728, longitude: 104.0668))) // Chengdu
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(CLLocationCoordinate2D(latitude: 18.2528, longitude: 109.5119))) // Sanya
 
-        let hk = CLLocationCoordinate2D(latitude: 22.3193, longitude: 114.1694)
-        XCTAssertFalse(GeoCoordinateTransform.isInMainlandChina(hk))
+        // Overseas & nearby neighbors + HK/Taiwan MUST NOT be shifted!
+        let overseas: [(String, Double, Double)] = [
+            ("Tokyo",    35.6762, 139.6503),
+            ("Fukuoka",  33.5902, 130.4017),
+            ("Okinawa",  26.2124, 127.6809),
+            ("Seoul",    37.5665, 126.9780),
+            ("Hanoi",    21.0278, 105.8342),
+            ("Taipei",   25.0330, 121.5654),
+            ("HongKong", 22.3193, 114.1694),
+            ("NewYork",  40.7128, -74.0060),
+        ]
+        for (name, lat, lon) in overseas {
+            let c = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            XCTAssertFalse(GeoCoordinateTransform.isInMainlandChina(c), "\(name) must not be treated as Mainland China")
+            let out = GeoCoordinateTransform.wgs84ToGCJ02(c)
+            XCTAssertEqual(out.latitude, lat, accuracy: 1e-9, "\(name) lat shifted")
+            XCTAssertEqual(out.longitude, lon, accuracy: 1e-9, "\(name) lon shifted")
+        }
     }
 }
