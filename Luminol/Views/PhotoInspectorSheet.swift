@@ -13,10 +13,13 @@ struct PhotoInspectorSheet: View {
     @State private var placeName: String? = nil
     @State private var copiedCoords = false
     @State private var satelliteMap = false
-    @State private var mapRegion: MKCoordinateRegion = MKCoordinateRegion(
-        center: CLLocationCoordinate2D(latitude: 35.6762, longitude: 139.6503),
-        span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
-    )
+    @State private var useChinaGCJ02 = true
+
+    private func mapDisplayCoordinate(for rawWGS84: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        (useChinaGCJ02 && GeoCoordinateTransform.isInMainlandChina(rawWGS84))
+            ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84)
+            : rawWGS84
+    }
 
     private static let dateFmt: DateFormatter = {
         let f = DateFormatter()
@@ -43,10 +46,8 @@ struct PhotoInspectorSheet: View {
             }
             .onAppear {
                 if let c = metadata?.coordinate {
-                    mapRegion = MKCoordinateRegion(
-                        center: c,
-                        span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
-                    )
+                    useChinaGCJ02 = GeoCoordinateTransform.isInMainlandChina(c)
+                    // CLGeocoder expects authentic raw WGS-84 (iOS handles region conversion internally)
                     reverseGeocode(c)
                 }
             }
@@ -111,24 +112,40 @@ struct PhotoInspectorSheet: View {
     private var locationMapSection: some View {
         Section(lang.t("Location", "拍摄位置")) {
             if let coord = metadata?.coordinate {
+                let displayCoord = mapDisplayCoordinate(for: coord)
+                let inChina = GeoCoordinateTransform.isInMainlandChina(coord)
                 VStack(alignment: .leading, spacing: 10) {
                     ZStack(alignment: .topTrailing) {
                         InspectorMapView(
-                            coordinate: coord,
+                            coordinate: displayCoord,
                             title: item.primaryFileName,
                             isSatellite: satelliteMap
                         )
                         .frame(height: 210)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                        Button {
-                            satelliteMap.toggle()
-                        } label: {
-                            Image(systemName: satelliteMap ? "map" : "globe.asia.australia.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(8)
-                                .background(.ultraThinMaterial)
-                                .clipShape(Circle())
+                        HStack(spacing: 6) {
+                            if inChina {
+                                Button {
+                                    useChinaGCJ02.toggle()
+                                } label: {
+                                    Text(useChinaGCJ02 ? "GCJ-02" : "WGS-84")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 6)
+                                        .background(.ultraThinMaterial)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            Button {
+                                satelliteMap.toggle()
+                            } label: {
+                                Image(systemName: satelliteMap ? "map" : "globe.asia.australia.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(8)
+                                    .background(.ultraThinMaterial)
+                                    .clipShape(Circle())
+                            }
                         }
                         .padding(10)
                     }
@@ -139,7 +156,7 @@ struct PhotoInspectorSheet: View {
                     }
 
                     if let dec = metadata?.decimalCoordinatesText {
-                        LabeledContent(lang.t("Coordinates", "经纬度")) {
+                        LabeledContent(lang.t("Coordinates (WGS-84)", "经纬度 (WGS-84)")) {
                             Text(dec)
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -179,7 +196,7 @@ struct PhotoInspectorSheet: View {
                         .controlSize(.small)
 
                         Button {
-                            openInAppleMaps(coord: coord, name: placeName ?? item.primaryFileName)
+                            openInAppleMaps(coord: displayCoord, name: placeName ?? item.primaryFileName)
                         } label: {
                             Label(lang.t("Apple Maps", "在地图中打开"), systemImage: "arrow.up.right.square")
                                 .font(.caption.weight(.medium))
@@ -337,5 +354,13 @@ private struct InspectorMapView: UIViewRepresentable {
 
     func updateUIView(_ mv: MKMapView, context: Context) {
         mv.mapType = isSatellite ? .hybrid : .standard
+        if let ann = mv.annotations.first as? MKPointAnnotation {
+            let dLat = abs(ann.coordinate.latitude - coordinate.latitude)
+            let dLon = abs(ann.coordinate.longitude - coordinate.longitude)
+            if dLat > 1e-6 || dLon > 1e-6 {
+                ann.coordinate = coordinate
+                mv.setCenter(coordinate, animated: true)
+            }
+        }
     }
 }

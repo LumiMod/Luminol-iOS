@@ -1,4 +1,5 @@
 import XCTest
+import CoreLocation
 @testable import Luminol
 
 final class GalleryProtocolTests: XCTestCase {
@@ -145,5 +146,24 @@ final class GalleryProtocolTests: XCTestCase {
         XCTAssertEqual(unpacked[0].jpegData, jpg1)
         XCTAssertEqual(unpacked[1].objID, 20)
         XCTAssertEqual(unpacked[1].jpegData, jpg2)
+    }
+
+    func testWGS84ToGCJ02ChinaMapCorrection() {
+        // Shanghai WGS-84 -> GCJ-02 shifts ~450-500m (dLat ~ -0.0019, dLon ~ +0.0045)
+        let sh = CLLocationCoordinate2D(latitude: 31.1011944, longitude: 121.5153528)
+        XCTAssertTrue(GeoCoordinateTransform.isInMainlandChina(sh))
+        let gcj = GeoCoordinateTransform.wgs84ToGCJ02(sh)
+        XCTAssertEqual(gcj.latitude, 31.09928, accuracy: 0.0005)
+        XCTAssertEqual(gcj.longitude, 121.51984, accuracy: 0.0005)
+
+        // Overseas (Tokyo) & HK/Taiwan must NOT be shifted
+        let tokyo = CLLocationCoordinate2D(latitude: 35.6762, longitude: 139.6503)
+        XCTAssertFalse(GeoCoordinateTransform.isInMainlandChina(tokyo))
+        let tokyoOut = GeoCoordinateTransform.wgs84ToGCJ02(tokyo)
+        XCTAssertEqual(tokyoOut.latitude, tokyo.latitude, accuracy: 1e-9)
+        XCTAssertEqual(tokyoOut.longitude, tokyo.longitude, accuracy: 1e-9)
+
+        let hk = CLLocationCoordinate2D(latitude: 22.3193, longitude: 114.1694)
+        XCTAssertFalse(GeoCoordinateTransform.isInMainlandChina(hk))
     }
 }
