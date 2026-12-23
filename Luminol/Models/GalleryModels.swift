@@ -78,24 +78,6 @@ enum GallerySlotFilter: Int, CaseIterable, Identifiable {
     }
 }
 
-enum GalleryMediaFilter: String, CaseIterable, Identifiable {
-    case all
-    case photos
-    case rawOnly
-    case geotagged
-
-    var id: String { rawValue }
-
-    func title(in lang: AppLanguage) -> String {
-        switch self {
-        case .all:       return lang.t("All", "全部")
-        case .photos:    return lang.t("Photos", "照片")
-        case .rawOnly:   return "RAW"
-        case .geotagged: return lang.t("GPS", "含定位")
-        }
-    }
-}
-
 struct PhotoExifMetadata: Codable, Equatable {
     let objID: UInt32
     var width: Int?

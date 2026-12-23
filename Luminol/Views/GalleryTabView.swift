@@ -381,36 +381,16 @@ struct GalleryTabView: View {
                 .padding(.top, 6)
             }
 
-            HStack(spacing: 8) {
+            if store.hasBothSlots {
                 Picker("Slot", selection: $store.slotFilter) {
                     ForEach(GallerySlotFilter.allCases) { s in
                         Text(s.title(in: lang)).tag(s)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 185)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(GalleryMediaFilter.allCases) { f in
-                            let active = store.mediaFilter == f
-                            Button {
-                                store.mediaFilter = f
-                            } label: {
-                                Text(f.title(in: lang))
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(active ? Color.accentColor : Color.white.opacity(0.1))
-                                    .foregroundStyle(active ? .white : .secondary)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                    }
-                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
 
             Divider()
         }

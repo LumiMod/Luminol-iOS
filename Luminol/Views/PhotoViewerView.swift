@@ -1,14 +1,15 @@
 import SwiftUI
 import UIKit
 
-/// Full-screen streaming photo viewer with pinch-to-zoom, swipe paging, live progressive
-/// BUDP preview, compact EXIF/GPS HUD, download options, and Info/Map inspector sheet.
+/// Full-screen streaming photo viewer backed by a viewport-only `UIPageViewController`
+/// (renders ONLY the visible photo + transient swipe neighbor, never all 1,000+ pages!)
+/// with native `UIScrollView` pinch-to-zoom, live BUDP progressive preview, EXIF HUD, and Map inspector.
 struct PhotoViewerView: View {
     @ObservedObject var store: GalleryStore
     let items: [CameraPhotoItem]
     let lang: AppLanguage
 
-    @State private var currentObjID: UInt32
+    @State private var currentIndex: Int
     @State private var showChrome = true
     @State private var showInspector = false
     @State private var showDownloadOptions = false
@@ -21,15 +22,13 @@ struct PhotoViewerView: View {
         self.store = store
         self.items = items
         self.lang = lang
-        self._currentObjID = State(initialValue: initialObjID)
+        let idx = items.firstIndex(where: { $0.objID == initialObjID }) ?? 0
+        self._currentIndex = State(initialValue: idx)
     }
 
     private var currentItem: CameraPhotoItem? {
-        items.first(where: { $0.objID == currentObjID }) ?? items.first
-    }
-
-    private var currentIndex: Int {
-        items.firstIndex(where: { $0.objID == currentObjID }) ?? 0
+        guard !items.isEmpty else { return nil }
+        return items[max(0, min(items.count - 1, currentIndex))]
     }
 
     private var currentMeta: PhotoExifMetadata? {
@@ -41,28 +40,30 @@ struct PhotoViewerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            TabView(selection: $currentObjID) {
-                ForEach(items) { item in
-                    ZoomableStreamingPhotoPage(
-                        image: store.previewImages[item.objID] ?? store.thumbnails[item.objID],
-                        isPreviewLoaded: store.previewImages[item.objID] != nil,
-                        isStreaming: store.streamingObjID == item.objID,
-                        progress: store.streamingProgress,
-                        speedMBps: store.lastSpeedMBps,
-                        onSingleTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
-                        }
-                    )
-                    .tag(item.objID)
+            ViewportPhotoPager(
+                items: items,
+                currentIndex: $currentIndex,
+                previewImages: store.previewImages,
+                thumbnails: store.thumbnails,
+                onSingleTap: {
+                    withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            )
             .ignoresSafeArea()
 
             if showChrome {
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
+                    if let msg = store.bannerMessage {
+                        Text(msg)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                            .padding(.bottom, 8)
+                    }
                     if let dl = store.downloadTask {
                         downloadProgressPill(dl)
                             .padding(.bottom, 8)
@@ -78,7 +79,7 @@ struct PhotoViewerView: View {
                 store.openViewerItem(it, in: items)
             }
         }
-        .onChange(of: currentObjID) { _ in
+        .onChange(of: currentIndex) { _ in
             if let it = currentItem {
                 store.openViewerItem(it, in: items)
             }
@@ -172,11 +173,14 @@ struct PhotoViewerView: View {
 
             Spacer()
 
-            if store.streamingObjID == currentObjID {
+            if let it = currentItem, store.streamingObjID == it.objID {
                 HStack(spacing: 6) {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(0.75)
+                    Text("\(Int(store.streamingProgress * 100))%")
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.white)
                     if store.lastSpeedMBps > 0.1 {
                         Text(String(format: "%.1f MB/s", store.lastSpeedMBps))
                             .font(.system(.caption2, design: .monospaced).weight(.semibold))
@@ -334,95 +338,204 @@ struct PhotoViewerView: View {
     }
 }
 
-/// Zoomable + pannable photo canvas supporting smooth thumbnail-to-streaming transitions.
-private struct ZoomableStreamingPhotoPage: View {
-    let image: UIImage?
-    let isPreviewLoaded: Bool
-    let isStreaming: Bool
-    let progress: Double
-    let speedMBps: Double
+// MARK: - Viewport-Only UIPageViewController (O(1) memory even for 10,000+ photos!)
+
+private struct ViewportPhotoPager: UIViewControllerRepresentable {
+    let items: [CameraPhotoItem]
+    @Binding var currentIndex: Int
+    let previewImages: [UInt32: UIImage]
+    let thumbnails: [UInt32: UIImage]
     let onSingleTap: () -> Void
 
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
 
-    var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(scale)
-                        .offset(offset)
-                        .blur(radius: isPreviewLoaded ? 0 : 1.5)
-                        .animation(.easeOut(duration: 0.16), value: isPreviewLoaded)
-                        .gesture(
-                            MagnificationGesture()
-                                .onChanged { val in
-                                    scale = max(1.0, min(5.0, lastScale * val))
-                                }
-                                .onEnded { _ in
-                                    if scale <= 1.05 {
-                                        withAnimation(.spring(response: 0.25)) {
-                                            scale = 1.0
-                                            offset = .zero
-                                        }
-                                        lastScale = 1.0
-                                        lastOffset = .zero
-                                    } else {
-                                        lastScale = scale
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: scale > 1.01 ? 0 : 1000)
-                                .onChanged { val in
-                                    guard scale > 1.01 else { return }
-                                    offset = CGSize(
-                                        width: lastOffset.width + val.translation.width,
-                                        height: lastOffset.height + val.translation.height
-                                    )
-                                }
-                                .onEnded { _ in
-                                    lastOffset = offset
-                                }
-                        )
-                        .onTapGesture(count: 2) {
-                            withAnimation(.spring(response: 0.25)) {
-                                if scale > 1.2 {
-                                    scale = 1.0
-                                    lastScale = 1.0
-                                    offset = .zero
-                                    lastOffset = .zero
-                                } else {
-                                    scale = 2.5
-                                    lastScale = 2.5
-                                }
-                            }
-                        }
-                        .onTapGesture(count: 1) {
-                            onSingleTap()
-                        }
-                } else {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(1.2)
-                        if isStreaming && progress > 0 {
-                            Text("\(Int(progress * 100))%")
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onSingleTap() }
-                }
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let pvc = UIPageViewController(
+            transitionStyle: .scroll,
+            navigationOrientation: .horizontal,
+            options: [.interPageSpacing: 16]
+        )
+        pvc.view.backgroundColor = .black
+        pvc.dataSource = context.coordinator
+        pvc.delegate = context.coordinator
+
+        if !items.isEmpty {
+            let safeIdx = max(0, min(items.count - 1, currentIndex))
+            let vc = context.coordinator.makePage(at: safeIdx)
+            pvc.setViewControllers([vc], direction: .forward, animated: false)
+        }
+        return pvc
+    }
+
+    func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
+        context.coordinator.parent = self
+        guard let visible = pvc.viewControllers?.first as? ZoomablePhotoPageController else { return }
+
+        // Update the currently visible viewport page in-place when streaming preview finishes!
+        if visible.pageIndex >= 0 && visible.pageIndex < items.count {
+            let item = items[visible.pageIndex]
+            let img = previewImages[item.objID] ?? thumbnails[item.objID]
+            let isCrisp = previewImages[item.objID] != nil
+            visible.updateImage(img, isCrisp: isCrisp)
+        }
+    }
+
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+        var parent: ViewportPhotoPager
+
+        init(_ parent: ViewportPhotoPager) {
+            self.parent = parent
+        }
+
+        func makePage(at index: Int) -> ZoomablePhotoPageController {
+            let item = parent.items[index]
+            let img = parent.previewImages[item.objID] ?? parent.thumbnails[item.objID]
+            let isCrisp = parent.previewImages[item.objID] != nil
+            return ZoomablePhotoPageController(
+                pageIndex: index,
+                image: img,
+                isCrisp: isCrisp,
+                onSingleTap: parent.onSingleTap
+            )
+        }
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            viewControllerBefore viewController: UIViewController
+        ) -> UIViewController? {
+            guard let cur = viewController as? ZoomablePhotoPageController,
+                  cur.pageIndex > 0 else { return nil }
+            return makePage(at: cur.pageIndex - 1)
+        }
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            viewControllerAfter viewController: UIViewController
+        ) -> UIViewController? {
+            guard let cur = viewController as? ZoomablePhotoPageController,
+                  cur.pageIndex + 1 < parent.items.count else { return nil }
+            return makePage(at: cur.pageIndex + 1)
+        }
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            didFinishAnimating finished: Bool,
+            previousViewControllers: [UIViewController],
+            transitionCompleted completed: Bool
+        ) {
+            guard completed,
+                  let cur = pageViewController.viewControllers?.first as? ZoomablePhotoPageController else { return }
+            if parent.currentIndex != cur.pageIndex {
+                parent.currentIndex = cur.pageIndex
             }
+        }
+    }
+}
+
+/// Lightweight native `UIScrollView` zoom page — zero gesture conflicts with `UIPageViewController`
+/// and immediately deallocated as soon as it scrolls off-screen!
+private final class ZoomablePhotoPageController: UIViewController, UIScrollViewDelegate {
+    let pageIndex: Int
+    private var currentImage: UIImage?
+    private var isCrisp: Bool
+    private let onSingleTap: () -> Void
+
+    private let scrollView = UIScrollView()
+    private let imageView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+
+    init(pageIndex: Int, image: UIImage?, isCrisp: Bool, onSingleTap: @escaping () -> Void) {
+        self.pageIndex = pageIndex
+        self.currentImage = image
+        self.isCrisp = isCrisp
+        self.onSingleTap = onSingleTap
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        scrollView.delegate = self
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 5.0
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bouncesZoom = true
+        scrollView.frame = view.bounds
+        scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(scrollView)
+
+        imageView.contentMode = .scaleAspectFit
+        imageView.frame = scrollView.bounds
+        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        scrollView.addSubview(imageView)
+
+        spinner.color = .white
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
+
+        applyImage()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if scrollView.zoomScale == 1.0 {
+            imageView.frame = scrollView.bounds
+        }
+    }
+
+    func updateImage(_ img: UIImage?, isCrisp: Bool) {
+        if self.currentImage === img && self.isCrisp == isCrisp { return }
+        self.currentImage = img
+        self.isCrisp = isCrisp
+        if isViewLoaded {
+            applyImage()
+        }
+    }
+
+    private func applyImage() {
+        imageView.image = currentImage
+        if currentImage == nil {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    @objc private func handleSingleTap() {
+        onSingleTap()
+    }
+
+    @objc private func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+        if scrollView.zoomScale > 1.05 {
+            scrollView.setZoomScale(1.0, animated: true)
+        } else {
+            let pt = gr.location(in: imageView)
+            let w = scrollView.bounds.width / 2.5
+            let h = scrollView.bounds.height / 2.5
+            scrollView.zoom(to: CGRect(x: pt.x - w / 2, y: pt.y - h / 2, width: w, height: h), animated: true)
         }
     }
 }
