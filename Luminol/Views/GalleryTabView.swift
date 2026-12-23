@@ -85,9 +85,10 @@ struct GalleryTabView: View {
                 Button(lang.t("Cancel", "取消"), role: .cancel) {}
             }
             .onAppear {
-                if !store.connectionState.isConnected && store.discoveredCameras.isEmpty {
-                    store.discoverCameras()
-                }
+                store.startAutoDiscoveryLoop()
+            }
+            .onDisappear {
+                store.stopAutoDiscoveryLoop()
             }
         }
     }
