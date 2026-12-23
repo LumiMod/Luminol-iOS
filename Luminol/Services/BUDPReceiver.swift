@@ -349,23 +349,104 @@ final class BUDPReceiver {
         return addr
     }
 
-    /// Broadcast + direct-unicast UDP LAN discovery for DC-S5 `galios.s5p` on port 5589.
-    static func discoverCameras(extraHosts: [String] = [], timeoutSec: Double = 1.0) -> [DiscoveredGalleryCamera] {
+    /// Enumerate active local IPv4 Wi-Fi (`en*`) and iPhone Personal Hotspot (`bridge*`/`ap*`)
+    /// interfaces to obtain exact directed subnet broadcast addresses & interface indices.
+    static func localLANBroadcastInterfaces() -> [(ifIndex: UInt32, broadcastIP: String, localIP: String)] {
+        var result: [(UInt32, String, String)] = []
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>? = nil
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = cursor {
+            let ifa = cur.pointee
+            cursor = ifa.ifa_next
+            let flags = Int32(ifa.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            guard let mask = ifa.ifa_netmask, mask.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+
+            let name = String(cString: ifa.ifa_name)
+            guard name.hasPrefix("en") || name.hasPrefix("bridge") || name.hasPrefix("ap") else { continue }
+
+            let sinAddr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let sinMask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let ipHost = UInt32(bigEndian: sinAddr)
+            let maskHost = UInt32(bigEndian: sinMask)
+            // Skip link-local 169.254.x.x
+            if (ipHost >> 16) == 0xA9FE { continue }
+
+            let bcastHost = (ipHost & maskHost) | ~maskHost
+            var bcastIn = in_addr(s_addr: bcastHost.bigEndian)
+            var localIn = in_addr(s_addr: sinAddr)
+            var bStr = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var lStr = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            inet_ntop(AF_INET, &bcastIn, &bStr, socklen_t(INET_ADDRSTRLEN))
+            inet_ntop(AF_INET, &localIn, &lStr, socklen_t(INET_ADDRSTRLEN))
+
+            let ifIdx = if_nametoindex(ifa.ifa_name)
+            result.append((ifIdx, String(cString: bStr), String(cString: lStr)))
+        }
+        return result
+    }
+
+    /// Active UDP LAN discovery on port 5589:
+    ///   - Sends directed subnet broadcasts bound to each Wi-Fi / Personal Hotspot interface (`IP_BOUND_IF`)
+    ///     so 5G cellular never hijacks broadcast routing on iOS!
+    ///   - Also listens on `:5589` (`SO_REUSEADDR | SO_REUSEPORT`) to catch unsolicited camera beacons.
+    static func discoverCameras(extraHosts: [String] = [], timeoutSec: Double = 1.2) -> [DiscoveredGalleryCamera] {
         let s = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard s >= 0 else { return [] }
         defer { Darwin.close(s) }
 
-        var bcast: Int32 = 1
-        _ = setsockopt(s, SOL_SOCKET, SO_BROADCAST, &bcast, socklen_t(MemoryLayout<Int32>.size))
+        var one: Int32 = 1
+        _ = setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        // Bind to :5589 so we receive BOTH probe replies AND periodic unsolicited camera beacons
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = GalleryProtocol.discoveryUDPPort.bigEndian
+        bindAddr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+        _ = withUnsafePointer(to: &bindAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
         let fl = fcntl(s, F_GETFL, 0)
         _ = fcntl(s, F_SETFL, fl | O_NONBLOCK)
 
+        let ifaces = localLANBroadcastInterfaces()
+        let localIPs = Set(ifaces.map { $0.localIP })
         let probe = GalleryProtocol.encodeDiscoveryProbe()
-        var targets = Set<String>(["255.255.255.255", GalleryProtocol.defaultAPHost])
-        for h in extraHosts where !h.isEmpty { targets.insert(h) }
+
+        var unicastTargets = Set<String>([GalleryProtocol.defaultAPHost])
+        for h in extraHosts where !h.isEmpty { unicastTargets.insert(h) }
 
         func sendProbes() {
-            for host in targets {
+            // 1. Interface-bound directed subnet broadcast + 255.255.255.255 per Wi-Fi/Hotspot NIC
+            for nic in ifaces {
+                var idx = nic.ifIndex
+                _ = setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                for bhost in Set([nic.broadcastIP, "255.255.255.255"]) {
+                    guard var dst = makeAddr(host: bhost, port: GalleryProtocol.discoveryUDPPort) else { continue }
+                    probe.withUnsafeBytes { raw in
+                        guard let ptr = raw.baseAddress else { return }
+                        _ = withUnsafePointer(to: &dst) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                Darwin.sendto(s, ptr, probe.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Clear interface binding & send direct unicast probes (saved IP + 192.168.54.1)
+            var zeroIdx: UInt32 = 0
+            _ = setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &zeroIdx, socklen_t(MemoryLayout<UInt32>.size))
+            for host in unicastTargets.union(["255.255.255.255"]) {
                 guard var dst = makeAddr(host: host, port: GalleryProtocol.discoveryUDPPort) else { continue }
                 probe.withUnsafeBytes { raw in
                     guard let ptr = raw.baseAddress else { return }
@@ -400,12 +481,14 @@ final class BUDPReceiver {
                     }
                 }
                 if nr >= GalleryProtocol.discReplySize {
+                    var ipStr = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var inAddr = from.sin_addr
+                    inet_ntop(AF_INET, &inAddr, &ipStr, socklen_t(INET_ADDRSTRLEN))
+                    let host = String(cString: ipStr)
+                    if localIPs.contains(host) { continue }
+
                     let data = Data(buf[0..<nr])
                     if let rep = GalleryProtocol.decodeDiscoveryReply(data) {
-                        var ipStr = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                        var inAddr = from.sin_addr
-                        inet_ntop(AF_INET, &inAddr, &ipStr, socklen_t(INET_ADDRSTRLEN))
-                        let host = String(cString: ipStr)
                         let cam = DiscoveredGalleryCamera(
                             host: host,
                             tcpPort: rep.tcpPort,

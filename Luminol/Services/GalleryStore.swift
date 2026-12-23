@@ -57,6 +57,7 @@ final class GalleryStore: ObservableObject {
     private var activePreviewTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var activeViewerObjID: UInt32?
+    private var autoDiscoveryTask: Task<Void, Never>?
 
     private init() {
         self.manualHost = UserDefaults.standard.string(forKey: Self.kLastHost) ?? GalleryProtocol.defaultAPHost
@@ -90,20 +91,41 @@ final class GalleryStore: ObservableObject {
 
     // MARK: - Discovery & Connection
 
-    func discoverCameras() {
+    func discoverCameras(silent: Bool = false) {
         let wasConnected = connectionState.isConnected
-        if !wasConnected { connectionState = .discovering }
+        if !wasConnected && !silent { connectionState = .discovering }
         let extra = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task.detached(priority: .userInitiated) {
-            let found = BUDPReceiver.discoverCameras(extraHosts: extra.isEmpty ? [] : [extra], timeoutSec: 1.0)
+            let found = BUDPReceiver.discoverCameras(extraHosts: extra.isEmpty ? [] : [extra], timeoutSec: 1.2)
             await MainActor.run {
-                self.discoveredCameras = found
-                if !self.connectionState.isConnected {
+                if !found.isEmpty || !silent {
+                    self.discoveredCameras = found
+                }
+                if !self.connectionState.isConnected && self.connectionState == .discovering {
                     self.connectionState = .disconnected
                 }
             }
         }
+    }
+
+    func startAutoDiscoveryLoop() {
+        autoDiscoveryTask?.cancel()
+        autoDiscoveryTask = Task {
+            var first = true
+            while !Task.isCancelled {
+                if !connectionState.isConnected {
+                    discoverCameras(silent: !first)
+                    first = false
+                }
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            }
+        }
+    }
+
+    func stopAutoDiscoveryLoop() {
+        autoDiscoveryTask?.cancel()
+        autoDiscoveryTask = nil
     }
 
     func connect(to host: String, port: UInt16 = GalleryProtocol.defaultTCPPort) {
