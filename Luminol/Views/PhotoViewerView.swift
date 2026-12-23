@@ -15,6 +15,8 @@ struct PhotoViewerView: View {
     @State private var showDownloadOptions = false
     @State private var shareURL: URL? = nil
     @State private var isPreparingShare = false
+    @State private var dismissDragOffset: CGSize = .zero
+    @State private var isDismissDragging = false
 
     @Environment(\.dismiss) private var dismiss
 
@@ -36,6 +38,10 @@ struct PhotoViewerView: View {
         return store.metadataByKey[item.cacheKey]
     }
 
+    private var dismissDragProgress: CGFloat {
+        min(1.0, max(0.0, dismissDragOffset.height / 240.0))
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -47,8 +53,27 @@ struct PhotoViewerView: View {
                 thumbnails: store.thumbnails,
                 onSingleTap: {
                     withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
+                },
+                onDismissDragChanged: { translation in
+                    isDismissDragging = true
+                    let dy = max(0, translation.height)
+                    let dx = translation.width * 0.35
+                    dismissDragOffset = CGSize(width: dx, height: dy)
+                },
+                onDismissDragEnded: { translation, velocity in
+                    let shouldDismiss = translation.height > 110 || (translation.height > 30 && velocity.y > 650)
+                    if shouldDismiss {
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            dismissDragOffset = .zero
+                            isDismissDragging = false
+                        }
+                    }
                 }
             )
+            .scaleEffect(1.0 - dismissDragProgress * 0.22)
+            .offset(dismissDragOffset)
             .ignoresSafeArea()
 
             if showChrome {
@@ -70,6 +95,8 @@ struct PhotoViewerView: View {
                     }
                     bottomBar
                 }
+                .opacity(isDismissDragging ? max(0.0, 1.0 - dismissDragProgress * 2.5) : 1.0)
+                .allowsHitTesting(!isDismissDragging)
                 .transition(.opacity)
             }
         }
@@ -346,6 +373,8 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
     let previewImages: [String: UIImage]
     let thumbnails: [String: UIImage]
     let onSingleTap: () -> Void
+    let onDismissDragChanged: (CGSize) -> Void
+    let onDismissDragEnded: (CGSize, CGPoint) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -357,9 +386,18 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
             navigationOrientation: .horizontal,
             options: [.interPageSpacing: 16]
         )
-        pvc.view.backgroundColor = .black
+        pvc.view.backgroundColor = .clear
         pvc.dataSource = context.coordinator
         pvc.delegate = context.coordinator
+        context.coordinator.pageViewController = pvc
+
+        let dismissPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleDismissPan(_:))
+        )
+        dismissPan.maximumNumberOfTouches = 1
+        dismissPan.delegate = context.coordinator
+        pvc.view.addGestureRecognizer(dismissPan)
 
         if !items.isEmpty {
             let safeIdx = max(0, min(items.count - 1, currentIndex))
@@ -383,11 +421,41 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: ViewportPhotoPager
+        weak var pageViewController: UIPageViewController?
 
         init(_ parent: ViewportPhotoPager) {
             self.parent = parent
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let pvc = pageViewController,
+                  let visible = pvc.viewControllers?.first as? ZoomablePhotoPageController,
+                  visible.isAtMinimumZoom else {
+                return false
+            }
+            let vel = pan.velocity(in: pvc.view.window ?? pvc.view)
+            // Begin interactive dismiss only on predominantly downward drags (never fight horizontal paging)
+            return vel.y > 0 && abs(vel.y) > abs(vel.x) * 1.15
+        }
+
+        @objc func handleDismissPan(_ pan: UIPanGestureRecognizer) {
+            guard let hostView = pageViewController?.view else { return }
+            let refView = hostView.window ?? hostView.superview ?? hostView
+            let t = pan.translation(in: refView)
+            let v = pan.velocity(in: refView)
+            switch pan.state {
+            case .began, .changed:
+                parent.onDismissDragChanged(CGSize(width: t.x, height: t.y))
+            case .ended:
+                parent.onDismissDragEnded(CGSize(width: t.x, height: t.y), v)
+            case .cancelled, .failed:
+                parent.onDismissDragEnded(.zero, .zero)
+            default:
+                break
+            }
         }
 
         func makePage(at index: Int) -> ZoomablePhotoPageController {
@@ -458,9 +526,13 @@ private final class ZoomablePhotoPageController: UIViewController, UIScrollViewD
 
     required init?(coder: NSCoder) { fatalError() }
 
+    var isAtMinimumZoom: Bool {
+        scrollView.zoomScale <= scrollView.minimumZoomScale + 0.02
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = .clear
 
         scrollView.delegate = self
         scrollView.minimumZoomScale = 1.0
