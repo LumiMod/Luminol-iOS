@@ -13,12 +13,12 @@ struct PhotoInspectorSheet: View {
     @State private var placeName: String? = nil
     @State private var copiedCoords = false
     @State private var satelliteMap = false
-    @State private var useChinaGCJ02 = true
+    @State private var useChinaGCJ02 = false
+    @State private var userOverrodeDatum = false
+    @State private var isMainlandChinaLocation = false
 
     private func mapDisplayCoordinate(for rawWGS84: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
-        (useChinaGCJ02 && GeoCoordinateTransform.isInMainlandChina(rawWGS84))
-            ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84)
-            : rawWGS84
+        useChinaGCJ02 ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84) : rawWGS84
     }
 
     private static let dateFmt: DateFormatter = {
@@ -46,7 +46,9 @@ struct PhotoInspectorSheet: View {
             }
             .onAppear {
                 if let c = metadata?.coordinate {
-                    useChinaGCJ02 = GeoCoordinateTransform.isInMainlandChina(c)
+                    let inCN = GeoCoordinateTransform.isInMainlandChina(c)
+                    isMainlandChinaLocation = inCN
+                    useChinaGCJ02 = inCN
                     // CLGeocoder expects authentic raw WGS-84 (iOS handles region conversion internally)
                     reverseGeocode(c)
                 }
@@ -113,7 +115,7 @@ struct PhotoInspectorSheet: View {
         Section(lang.t("Location", "拍摄位置")) {
             if let coord = metadata?.coordinate {
                 let displayCoord = mapDisplayCoordinate(for: coord)
-                let inChina = GeoCoordinateTransform.isInMainlandChina(coord)
+                let inChina = isMainlandChinaLocation
                 VStack(alignment: .leading, spacing: 10) {
                     ZStack(alignment: .topTrailing) {
                         InspectorMapView(
@@ -127,6 +129,7 @@ struct PhotoInspectorSheet: View {
                         HStack(spacing: 6) {
                             if inChina {
                                 Button {
+                                    userOverrodeDatum = true
                                     useChinaGCJ02.toggle()
                                 } label: {
                                     Text(useChinaGCJ02 ? "GCJ-02" : "WGS-84")
@@ -310,9 +313,17 @@ struct PhotoInspectorSheet: View {
             let parts = [pm.locality, pm.subLocality, pm.name].compactMap { $0 }
             var unique: [String] = []
             for p in parts where !unique.contains(p) { unique.append(p) }
-            if !unique.isEmpty {
-                DispatchQueue.main.async {
+            let isoCN = (pm.isoCountryCode?.uppercased() == "CN")
+            DispatchQueue.main.async {
+                if !unique.isEmpty {
                     self.placeName = unique.joined(separator: " · ")
+                }
+                // Refine China/overseas boundary using Apple's authoritative CLPlacemark country code
+                if pm.isoCountryCode != nil {
+                    self.isMainlandChinaLocation = isoCN
+                    if !self.userOverrodeDatum {
+                        self.useChinaGCJ02 = isoCN
+                    }
                 }
             }
         }

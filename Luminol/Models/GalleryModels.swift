@@ -346,15 +346,44 @@ enum GeoCoordinateTransform {
     private static let a: Double = 6378245.0
     private static let ee: Double = 0.00669342162296594323
 
-    /// Returns true if the coordinate falls inside Mainland China (excluding HK, Macau, Taiwan).
+    /// Accurate Mainland China border polygon (lon, lat) excluding Korea, Japan/Okinawa/Kyushu,
+    /// Taiwan, Hong Kong, Macau, Vietnam, Laos, Myanmar, Thailand, India, Nepal, Mongolia & Russia.
+    private static let chinaMainlandPolygon: [(lon: Double, lat: Double)] = [
+        (73.6, 39.5), (75.0, 37.0), (78.5, 35.5), (79.0, 32.5), (81.5, 30.2),
+        (85.0, 28.2), (88.9, 27.3), (91.8, 27.7), (97.3, 28.2), (98.7, 25.0),
+        (97.8, 23.9), (99.5, 21.5), (101.8, 21.2), (104.0, 22.7), (106.7, 22.8),
+        (108.0, 21.5), (109.2, 21.4), (109.7, 20.1), (108.6, 19.3), (109.5, 18.1),
+        (111.1, 19.6), (110.5, 20.3), (112.0, 21.5), (113.5, 22.1), (114.5, 22.5),
+        (116.8, 23.3), (118.2, 24.4), (119.7, 25.4), (120.7, 27.1), (122.2, 30.8),
+        (121.9, 31.8), (120.5, 34.4), (119.3, 35.1), (122.7, 36.9), (122.1, 37.6),
+        (119.0, 37.5), (117.8, 39.1), (121.2, 38.8), (124.2, 39.8), (124.4, 40.1),
+        (126.9, 41.8), (128.1, 42.0), (130.6, 42.4), (131.3, 44.9), (133.2, 45.2),
+        (134.8, 48.4), (130.5, 48.0), (127.5, 50.2), (124.0, 53.3), (121.5, 53.5),
+        (119.9, 50.1), (117.5, 49.5), (115.5, 47.8), (119.5, 46.7), (115.0, 44.8),
+        (111.8, 43.7), (105.0, 42.0), (96.0, 42.7), (91.0, 45.0), (87.8, 49.1),
+        (85.5, 47.0), (82.0, 45.2), (80.0, 42.2), (76.0, 40.5)
+    ]
+
+    /// Returns true if the coordinate falls inside Mainland China (excluding HK, Macau, Taiwan,
+    /// Korea, Japan/Okinawa/Kyushu, Southeast Asia, Mongolia, etc.).
     static func isInMainlandChina(_ c: CLLocationCoordinate2D) -> Bool {
         let lat = c.latitude, lon = c.longitude
         guard lat >= 18.0 && lat <= 53.6 && lon >= 73.5 && lon <= 135.1 else { return false }
-        // Exclude Taiwan
-        if lat >= 21.8 && lat <= 25.4 && lon >= 119.9 && lon <= 122.1 { return false }
-        // Exclude Hong Kong & Macau
-        if lat >= 22.1 && lat <= 22.56 && lon >= 113.5 && lon <= 114.45 { return false }
-        return true
+        // Exclude Hong Kong & Macau enclaves along the southern coast
+        if lat >= 22.12 && lat <= 22.56 && lon >= 113.50 && lon <= 114.45 { return false }
+        // Ray-casting point-in-polygon test against Mainland China border
+        var inside = false
+        let poly = chinaMainlandPolygon
+        var j = poly.count - 1
+        for i in 0..<poly.count {
+            let xi = poly[i].lon, yi = poly[i].lat
+            let xj = poly[j].lon, yj = poly[j].lat
+            let intersects = ((yi > lat) != (yj > lat))
+                && (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)
+            if intersects { inside.toggle() }
+            j = i
+        }
+        return inside
     }
 
     /// Convert raw EXIF WGS-84 coordinate to GCJ-02 for Apple Maps display in Mainland China.
