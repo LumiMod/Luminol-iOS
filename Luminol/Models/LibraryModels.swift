@@ -289,6 +289,7 @@ struct ReconciliationResult {
     let deletedHashes: [String]
     let differentCardDetected: Bool
     let pendingAutoCopyHashes: [String]
+    let hashAliases: [String: String] // cameraHash -> canonical DB assetHash (for RAW+JPG sidecar deletion)
 }
 
 struct VaultStorageBreakdown: Equatable {

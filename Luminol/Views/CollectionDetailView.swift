@@ -203,11 +203,17 @@ struct CollectionDetailView: View {
                 store: store,
                 items: displayAssets,
                 initialHash: asset.assetHash,
-                lang: lang
+                lang: lang,
+                allowLiveJump: false
             )
         }
         .sheet(isPresented: $showAddToCollection) {
             AddToCollectionSheet(store: store, assets: selectedAssets, lang: lang)
+        }
+        .onChange(of: isSelecting) { selecting in
+            if !selecting {
+                scrubFrameStore.frames.removeAll(keepingCapacity: false)
+            }
         }
         .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
             Task {
@@ -292,7 +298,7 @@ struct CollectionDetailView: View {
     private var selectionBar: some View {
         VStack(spacing: 8) {
             HStack {
-                Text(lang.t("\(selectedHashes.count) selected", "已选 \(selectedHashes.count) 张"))
+                Text(lang.t("\(selectedAssets.count) selected", "已选 \(selectedAssets.count) 张"))
                     .font(.caption.weight(.semibold))
                 Spacer()
                 if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {

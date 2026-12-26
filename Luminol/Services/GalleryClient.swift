@@ -12,25 +12,27 @@ enum GalleryClientError: LocalizedError {
     case timeout
 
     var errorDescription: String? {
+        let isZH = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+        func t(_ en: String, _ zh: String) -> String { isZH ? zh : en }
         switch self {
-        case .notConnected:            return "Not connected to camera"
-        case .connectFailed:           return "Unable to connect to camera"
-        case .socketIO:                return "Network connection interrupted"
-        case .protocolError:           return "Unexpected response from camera"
-        case .protectedOnCamera:       return "This photo is protected on the camera and cannot be deleted"
+        case .notConnected:            return t("Not connected to camera", "未连接到相机")
+        case .connectFailed:           return t("Unable to connect to camera", "无法连接到相机")
+        case .socketIO:                return t("Network connection interrupted", "网络连接已中断")
+        case .protocolError:           return t("Unexpected response from camera", "相机响应异常")
+        case .protectedOnCamera:       return t("This photo is protected on the camera and cannot be deleted", "该照片已在相机中加锁保护，无法删除")
         case .serverStatus(let st):
             if st == GalleryProtocol.Status.busy.rawValue {
-                return "Camera is busy, please try again"
+                return t("Camera is busy, please try again", "相机正忙，请稍后重试")
             }
             if st == GalleryProtocol.Status.protected.rawValue {
-                return "This photo is protected on the camera and cannot be deleted"
+                return t("This photo is protected on the camera and cannot be deleted", "该照片已在相机中加锁保护，无法删除")
             }
             if st == GalleryProtocol.Status.unsup.rawValue {
-                return "Camera firmware does not support this operation"
+                return t("Camera firmware does not support this operation", "当前相机固件不支持此操作")
             }
-            return "Camera could not complete the request"
-        case .cancelled:               return "Transfer cancelled"
-        case .timeout:                 return "Connection timed out"
+            return t("Camera could not complete the request", "相机无法完成该请求")
+        case .cancelled:               return t("Transfer cancelled", "传输已取消")
+        case .timeout:                 return t("Connection timed out", "连接超时")
         }
     }
 }
@@ -264,8 +266,9 @@ final class GalleryClient: @unchecked Sendable {
                             prepareSink: { totalSize in
                                 full.reserveCapacity(totalSize)
                             },
-                            writeChunk: { chunk, offset, totalSize, mbps in
+                            writeChunk: { chunk, offset, totalSize, mbps, emitProgress in
                                 full.append(chunk)
+                                guard emitProgress else { return }
                                 let snapshot: Data? = (emitPrefixData && offset < totalSize) ? full : nil
                                 onStreamUpdate(snapshot, offset, totalSize, mbps)
                             },
@@ -307,9 +310,11 @@ final class GalleryClient: @unchecked Sendable {
                             kind: kind,
                             startEpoch: startEpoch,
                             prepareSink: { _ in },
-                            writeChunk: { chunk, offset, totalSize, mbps in
+                            writeChunk: { chunk, offset, totalSize, mbps, emitProgress in
                                 try fh.write(contentsOf: chunk)
-                                onProgress(offset, totalSize, mbps)
+                                if emitProgress {
+                                    onProgress(offset, totalSize, mbps)
+                                }
                             },
                             onProgressOnly: { received, totalSize, mbps in
                                 onProgress(received, totalSize, mbps)
@@ -425,7 +430,7 @@ final class GalleryClient: @unchecked Sendable {
         kind: GalleryProtocol.AssetKind,
         startEpoch: UInt64,
         prepareSink: (Int) throws -> Void,
-        writeChunk: (_ chunk: Data, _ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double) throws -> Void,
+        writeChunk: (_ chunk: Data, _ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double, _ emitProgress: Bool) throws -> Void,
         onProgressOnly: @escaping (_ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double) -> Void
     ) throws -> Double {
         try checkNotCancelled(since: startEpoch)
@@ -511,7 +516,7 @@ final class GalleryClient: @unchecked Sendable {
                 totalWritten += chunkData.count
                 let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
                 let mbps = (Double(totalWritten) / 1_048_576.0) / dt
-                try writeChunk(chunkData, totalWritten, totalSize, mbps)
+                try writeChunk(chunkData, totalWritten, totalSize, mbps, true)
             }
         } else {
             // TCP fallback streaming (EVT_TCP_CHUNK + EVT_CHUNK_DONE)
@@ -524,13 +529,9 @@ final class GalleryClient: @unchecked Sendable {
                     totalWritten += slice.count
                     let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
                     let mbps = (Double(totalWritten) / 1_048_576.0) / dt
-                    if totalWritten - lastEmit >= 48 * 1024 || totalWritten >= totalSize {
-                        lastEmit = totalWritten
-                        try writeChunk(slice, totalWritten, totalSize, mbps)
-                    } else {
-                        // Still write the slice to sink without firing redundant UI updates
-                        try writeChunk(slice, totalWritten, totalSize, mbps)
-                    }
+                    let shouldEmit = (totalWritten - lastEmit >= 48 * 1024 || totalWritten >= totalSize)
+                    if shouldEmit { lastEmit = totalWritten }
+                    try writeChunk(slice, totalWritten, totalSize, mbps, shouldEmit)
                 } else if f.type == GalleryProtocol.Rsp.chunkDone.rawValue {
                     if f.payload.count >= 8 {
                         let st = UInt8(GalleryProtocol.readU32LE(f.payload, at: 4) & 0xFF)
