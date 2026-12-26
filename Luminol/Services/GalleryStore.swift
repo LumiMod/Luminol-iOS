@@ -128,6 +128,7 @@ final class GalleryStore: ObservableObject {
     private var autoDiscoveryTask: Task<Void, Never>?
     private var liveSyncTask: Task<Void, Never>?
     private var lastSeenChangeSeq: UInt32? = nil
+    private var emptyLiveRecheckRemaining: Int = 0
     private var memWarnObserver: NSObjectProtocol?
 
     private init() {
@@ -187,6 +188,7 @@ final class GalleryStore: ObservableObject {
         liveSyncTask?.cancel()
         liveSyncTask = nil
         lastSeenChangeSeq = nil
+        emptyLiveRecheckRemaining = 0
         latestArrivedAssetHash = nil
         cameraSupportsLiveSync = false
         cameraSupportsDelete = false
@@ -432,6 +434,7 @@ final class GalleryStore: ObservableObject {
                 cameraSupportsDelete = info.supportsDelete
                 cameraSupportsLiveSync = info.supportsLiveSync
                 lastSeenChangeSeq = nil
+                emptyLiveRecheckRemaining = 0
                 connectionState = .connected(
                     host: trimmed,
                     model: info.model.isEmpty ? "LUMIX DC-S5" : info.model,
@@ -468,6 +471,7 @@ final class GalleryStore: ObservableObject {
         liveSyncTask?.cancel()
         liveSyncTask = nil
         lastSeenChangeSeq = nil
+        emptyLiveRecheckRemaining = 0
         latestArrivedAssetHash = nil
         cameraSupportsLiveSync = false
         cameraSupportsDelete = false
@@ -509,9 +513,12 @@ final class GalleryStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled, connectionState.isConnected else { break }
 
-                // Skip polling while any active transfer, scan, share, or delete owns the link
+                // Skip polling while heavy transfers, scan, share, or delete own the link.
+                // Note: Do NOT skip for `isFetchingThumbBatch` — `pollStatus()` is a 16-byte RPC that
+                // completes in ~2 ms right after the current 24-thumb batch on `ioQueue`, so shooting
+                // while grid thumbnails are still loading still triggers live sync immediately.
                 if isDownloading || isDeletingFromCamera || isLoadingList ||
-                    streamingKey != nil || isFetchingThumbBatch || activeBackgroundCopyHash != nil ||
+                    streamingKey != nil || activeBackgroundCopyHash != nil ||
                     isPreparingShareFile {
                     continue
                 }
@@ -523,8 +530,25 @@ final class GalleryStore: ObservableObject {
                     }
                     if liveAutoSync && st.changeSeq != lastSeenChangeSeq &&
                         !st.isShotSettling && !st.isScanActive && !st.isBusy {
-                        lastSeenChangeSeq = st.changeSeq
-                        await reloadCatalog(forceRescan: true, isUserRefresh: false, isLiveAutoUpdate: true)
+                        let targetSeq = st.changeSeq
+                        let outcome = await reloadCatalog(forceRescan: true, isUserRefresh: false, isLiveAutoUpdate: true)
+                        // Only advance lastSeenChangeSeq after reload succeeds (transient BUSY/timeout retries cleanly!)
+                        if outcome.succeeded {
+                            lastSeenChangeSeq = targetSeq
+                            if outcome.hadChanges {
+                                emptyLiveRecheckRemaining = 0
+                            } else {
+                                // Shot notification can precede SD flush on RAW+JPG/burst: schedule up to 2 follow-up rescans.
+                                emptyLiveRecheckRemaining = 2
+                            }
+                        }
+                    } else if liveAutoSync && emptyLiveRecheckRemaining > 0 &&
+                        !st.isShotSettling && !st.isScanActive && !st.isBusy {
+                        emptyLiveRecheckRemaining -= 1
+                        let outcome = await reloadCatalog(forceRescan: true, isUserRefresh: false, isLiveAutoUpdate: true)
+                        if outcome.succeeded && outcome.hadChanges {
+                            emptyLiveRecheckRemaining = 0
+                        }
                     }
                 } catch {
                     // Transient timeout/busy: retry cleanly next cycle
@@ -535,13 +559,15 @@ final class GalleryStore: ObservableObject {
 
     // MARK: - Catalog Loading & Reconciliation
 
+    @discardableResult
     func reloadCatalog(
         forceRescan: Bool,
         isUserRefresh: Bool = true,
         isLiveAutoUpdate: Bool = false,
         lang: AppLanguage = .system
-    ) async {
-        guard client.isConnected else { return }
+    ) async -> (succeeded: Bool, hadChanges: Bool) {
+        guard client.isConnected else { return (false, false) }
+        if isUserRefresh { emptyLiveRecheckRemaining = 0 }
         isLoadingList = true
         defer { isLoadingList = false }
 
@@ -559,7 +585,7 @@ final class GalleryStore: ObservableObject {
 
         do {
             let fetched = try await client.listItems(slot: .all, forceRescan: forceRescan)
-            guard catalogGeneration == gen else { return }
+            guard catalogGeneration == gen else { return (false, false) }
 
             var scannedSlots: Set<Int> = []
             for it in fetched {
@@ -701,8 +727,13 @@ final class GalleryStore: ObservableObject {
                 }
             }
             refreshCacheSize()
+            let hadChanges = !rec.addedHashes.isEmpty || !rec.deletedHashes.isEmpty
+            return (true, hadChanges)
         } catch {
-            showBanner(error.localizedDescription)
+            if !isLiveAutoUpdate {
+                showBanner(error.localizedDescription)
+            }
+            return (false, false)
         }
     }
 
@@ -785,9 +816,9 @@ final class GalleryStore: ObservableObject {
         defer { isFetchingThumbBatch = false }
 
         while !pendingThumbHashes.isEmpty && client.isConnected {
-            // Yield link completely to full-screen viewer, manual download, delete, share, or auto-copy
+            // Yield link completely to full-screen viewer, manual download, delete, share, catalog scan, or auto-copy
             if activeViewerKey != nil || streamingKey != nil || isDownloading ||
-                isDeletingFromCamera || activeBackgroundCopyHash != nil || isPreparingShareFile {
+                isDeletingFromCamera || isLoadingList || activeBackgroundCopyHash != nil || isPreparingShareFile {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 continue
             }
