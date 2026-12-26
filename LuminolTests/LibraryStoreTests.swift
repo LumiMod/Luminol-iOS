@@ -1,0 +1,328 @@
+import XCTest
+@testable import Luminol
+
+final class LibraryStoreTests: XCTestCase {
+    private var tempDir: URL!
+    private var db: LibraryDatabase!
+
+    override func setUp() {
+        super.setUp()
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LuminolLibTest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        db = LibraryDatabase(url: tempDir.appendingPathComponent("library.sqlite"))
+    }
+
+    override func tearDown() {
+        db = nil
+        try? FileManager.default.removeItem(at: tempDir)
+        super.tearDown()
+    }
+
+    private func makeItem(
+        objID: UInt32,
+        slot: Int = 0,
+        dir: String = "100_PANA",
+        stem: String,
+        mediaType: CameraMediaType = .jpeg,
+        jpgSize: UInt32 = 8_000_000,
+        rawSize: UInt32 = 0,
+        wallClock: String = "20261227_100000",
+        isProtected: Bool = false
+    ) -> CameraPhotoItem {
+        CameraPhotoItem(
+            objID: objID,
+            slotIndex: slot,
+            mediaType: mediaType,
+            stem: stem,
+            dirName: dir,
+            jpgSize: jpgSize,
+            rawSize: rawSize,
+            captureDate: PhotoAssetHash.date(from: wallClock),
+            captureWallClock: wallClock,
+            isHSP: false,
+            knownHasGPS: false,
+            isProtected: isProtected
+        )
+    }
+
+    func testAssetHashIsTimezoneAndSlotIndependent() {
+        let h1 = PhotoAssetHash.compute(
+            dirName: "100_PANA", stem: "P1000123", mediaType: .rawJpeg,
+            jpgSize: 8_123_456, rawSize: 38_000_000, captureWallClock: "20261227_143005"
+        )
+        let h2 = PhotoAssetHash.compute(
+            dirName: "100_pana", stem: "p1000123", mediaType: .rawJpeg,
+            jpgSize: 8_123_456, rawSize: 38_000_000, captureWallClock: "20261227_143005"
+        )
+        XCTAssertEqual(h1, h2)
+        XCTAssertEqual(h1.count, 32)
+
+        // Same photo in SD1 vs SD2 with shifted objID produces identical assetHash
+        let sd1 = makeItem(objID: 1, slot: 0, stem: "P1000123", jpgSize: 8_123_456, wallClock: "20261227_143005")
+        let sd2 = makeItem(objID: 100099, slot: 1, stem: "P1000123", jpgSize: 8_123_456, wallClock: "20261227_143005")
+        XCTAssertEqual(sd1.assetHash, sd2.assetHash)
+
+        // Different file size yields distinct hash
+        let other = makeItem(objID: 2, slot: 0, stem: "P1000123", jpgSize: 8_123_457, wallClock: "20261227_143005")
+        XCTAssertNotEqual(sd1.assetHash, other.assetHash)
+    }
+
+    func testDeterministicTotalOrderSortingWithIdenticalTimestamps() {
+        let a = makeItem(objID: 1, dir: "100_PANA", stem: "P1000001", wallClock: "20261227_100000")
+        let b = makeItem(objID: 2, dir: "100_PANA", stem: "P1000002", wallClock: "20261227_100000")
+        let c = makeItem(objID: 3, dir: "101_PANA", stem: "P1000001", wallClock: "20261227_100000")
+        let d = makeItem(objID: 4, dir: "100_PANA", stem: "P1000001", wallClock: "20261227_100001")
+
+        _ = db.reconcileCatalog(liveItems: [a, b, c, d], scannedSlots: [0], cameraID: "S5")
+        let sorted = db.loadAllAssets()
+        XCTAssertEqual(sorted.map { "\($0.dirName)/\($0.stem)/\($0.captureWallClock)" }, [
+            "100_PANA/P1000001/20261227_100001",
+            "101_PANA/P1000001/20261227_100000",
+            "100_PANA/P1000002/20261227_100000",
+            "100_PANA/P1000001/20261227_100000"
+        ])
+    }
+
+    func testCollectionsFavoritesAndSortModesPersistAcrossReopen() {
+        let items = [
+            makeItem(objID: 1, stem: "P1000001", wallClock: "20261227_100001"),
+            makeItem(objID: 2, stem: "P1000002", wallClock: "20261227_100002"),
+            makeItem(objID: 3, stem: "P1000003", wallClock: "20261227_100003")
+        ]
+        _ = db.reconcileCatalog(liveItems: items, scannedSlots: [0], cameraID: "S5")
+
+        XCTAssertTrue(db.toggleFavorite(assetHash: items[0].assetHash))
+        let col = db.createCollection(title: "Japan Trip")
+        db.addAssets([items[0].assetHash, items[2].assetHash], toCollection: col.id)
+        db.updateCollectionSort(id: col.id, mode: .manual)
+        db.reorderCollectionItem(collectionID: col.id, assetHash: items[2].assetHash, newRank: 100)
+        db.reorderCollectionItem(collectionID: col.id, assetHash: items[0].assetHash, newRank: 200)
+
+        // Reopen DB from disk and verify persistence
+        let db2 = LibraryDatabase(url: tempDir.appendingPathComponent("library.sqlite"))
+        let cols = db2.loadCollections()
+        XCTAssertEqual(cols.count, 2)
+        let reopenedCol = cols.first(where: { $0.id == col.id })
+        XCTAssertEqual(reopenedCol?.title, "Japan Trip")
+        XCTAssertEqual(reopenedCol?.itemCount, 2)
+        XCTAssertEqual(
+            db2.loadCollectionAssetHashes(collectionID: col.id, sortMode: .manual),
+            [items[2].assetHash, items[0].assetHash]
+        )
+        XCTAssertEqual(db2.asset(for: items[0].assetHash)?.isFavorited, true)
+    }
+
+    func testReconciliationSameCardDeletionAndOtherCardGuard() {
+        let cardA = (1...6).map { i in
+            makeItem(objID: UInt32(i), stem: String(format: "P100000%d", i), wallClock: "20261227_10000\(i)")
+        }
+        let r1 = db.reconcileCatalog(liveItems: cardA, scannedSlots: [0], cameraID: "S5")
+        XCTAssertEqual(r1.addedHashes.count, 6)
+        XCTAssertFalse(r1.differentCardDetected)
+
+        // Mark #1 as downloaded & favorited
+        db.markDownloadedToPhotos(assetHash: cardA[0].assetHash, phAssetLocalID: "ph-1")
+        _ = db.toggleFavorite(assetHash: cardA[0].assetHash)
+
+        // Same card, #1 deleted on camera + #7 newly shot
+        let cardAAfter = Array(cardA.dropFirst()) + [
+            makeItem(objID: 7, stem: "P1000007", wallClock: "20261227_100007")
+        ]
+        let r2 = db.reconcileCatalog(liveItems: cardAAfter, scannedSlots: [0], cameraID: "S5")
+        XCTAssertFalse(r2.differentCardDetected)
+        XCTAssertEqual(r2.addedHashes.count, 1)
+        XCTAssertEqual(r2.deletedHashes, [cardA[0].assetHash])
+
+        // Local downloaded copy & favorite MUST remain intact!
+        let deletedAsset = db.asset(for: cardA[0].assetHash)
+        XCTAssertEqual(deletedAsset?.cameraStatus, .deletedOnCamera)
+        XCTAssertEqual(deletedAsset?.downloadedToPhotos, true)
+        XCTAssertEqual(deletedAsset?.isFavorited, true)
+
+        // Swap to completely different SD card (0 overlap, >= 5 previous items)
+        let cardB = (1...5).map { i in
+            makeItem(objID: UInt32(i), stem: String(format: "P200000%d", i), wallClock: "20261228_12000\(i)")
+        }
+        let r3 = db.reconcileCatalog(liveItems: cardB, scannedSlots: [0], cameraID: "S5")
+        XCTAssertTrue(r3.differentCardDetected)
+        XCTAssertTrue(r3.deletedHashes.isEmpty)
+        XCTAssertEqual(db.asset(for: cardA[1].assetHash)?.cameraStatus, .offlineOtherCard)
+    }
+
+    func testReconciliationMigratesRawSidecarDeletionWithoutLosingFavorite() {
+        let pair = makeItem(
+            objID: 1, stem: "P1000500", mediaType: .rawJpeg,
+            jpgSize: 9_000_000, rawSize: 38_000_000, wallClock: "20261227_150000"
+        )
+        _ = db.reconcileCatalog(liveItems: [pair], scannedSlots: [0], cameraID: "S5")
+        _ = db.toggleFavorite(assetHash: pair.assetHash)
+
+        // User deletes only .RW2 on camera -> item turns into JPG-only
+        let jpgOnly = makeItem(
+            objID: 1, stem: "P1000500", mediaType: .jpeg,
+            jpgSize: 9_000_000, rawSize: 0, wallClock: "20261227_150000"
+        )
+        let rec = db.reconcileCatalog(liveItems: [jpgOnly], scannedSlots: [0], cameraID: "S5")
+        XCTAssertTrue(rec.deletedHashes.isEmpty)
+        let migrated = db.asset(for: pair.assetHash)
+        XCTAssertEqual(migrated?.mediaType, .jpeg)
+        XCTAssertEqual(migrated?.rawSize, 0)
+        XCTAssertEqual(migrated?.isFavorited, true)
+        XCTAssertEqual(migrated?.cameraStatus, .presentOnCamera)
+    }
+
+    func testDeleteWireParity44Bytes() {
+        let item = makeItem(
+            objID: 100005, slot: 1, dir: "102_PANA", stem: "P1000777",
+            mediaType: .rawJpeg, jpgSize: 9_123_456, rawSize: 38_654_321
+        )
+        let payload = GalleryProtocol.encodeDeletePayload(item: item, mask: .all)
+        XCTAssertEqual(payload.count, 44)
+        XCTAssertEqual(GalleryProtocol.readU32LE(payload, at: 0), 100005)
+        XCTAssertEqual(payload[4], 1)
+        XCTAssertEqual(payload[5], GalleryProtocol.DeleteMask.all.rawValue)
+        XCTAssertEqual(payload[6], CameraMediaType.rawJpeg.rawValue)
+        XCTAssertEqual(GalleryProtocol.readU32LE(payload, at: 8), 9_123_456)
+        XCTAssertEqual(GalleryProtocol.readU32LE(payload, at: 12), 38_654_321)
+        XCTAssertEqual(GalleryProtocol.readCString(payload, at: 16, maxLen: 8), "102_PANA")
+        XCTAssertEqual(GalleryProtocol.readCString(payload, at: 24, maxLen: 16), "P1000777")
+
+        var rsp = Data(repeating: 0, count: 8)
+        rsp[0] = 0 // OK
+        rsp[1] = 1 // deleted JPG
+        rsp[2] = CameraMediaType.raw.rawValue
+        rsp[4] = 0xA5; rsp[5] = 0x86; rsp[6] = 0x01; rsp[7] = 0x00 // 100005 LE
+        let decoded = GalleryProtocol.decodeDeleteResponse(rsp)
+        XCTAssertEqual(decoded?.status, 0)
+        XCTAssertEqual(decoded?.deletedMask, .jpg)
+        XCTAssertEqual(decoded?.remainingMediaType, CameraMediaType.raw.rawValue)
+        XCTAssertEqual(decoded?.objID, 100005)
+    }
+
+    func testHDImageEncodingProduces1620x1080HEIC() throws {
+        let size = CGSize(width: 3000, height: 2000)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let img = renderer.image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 400, y: 300, width: 900, height: 600))
+        }
+        let jpegData = try XCTUnwrap(img.jpegData(compressionQuality: 0.85))
+        let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpegData))
+
+        let cg = try XCTUnwrap(encoded.decodedImage.cgImage)
+        XCTAssertEqual(cg.width, 1620)
+        XCTAssertEqual(cg.height, 1080)
+        XCTAssertGreaterThan(encoded.data.count, 0)
+
+        let roundTrip = try XCTUnwrap(GalleryImageCache.decodeImage(from: encoded.data, maxPixel: 1620))
+        let rtCG = try XCTUnwrap(roundTrip.cgImage)
+        XCTAssertEqual(rtCG.width, 1620)
+        XCTAssertEqual(rtCG.height, 1080)
+
+        if encoded.isHEIC {
+            XCTAssertGreaterThanOrEqual(encoded.data.count, 16)
+            let boxType = String(decoding: encoded.data[4..<8], as: UTF8.self)
+            XCTAssertEqual(boxType, "ftyp")
+            let headerPrefix = String(decoding: encoded.data[8..<min(encoded.data.count, 32)], as: UTF8.self)
+            XCTAssertTrue(headerPrefix.contains("heic") || headerPrefix.contains("mif1"))
+        }
+    }
+
+    func testLocalMediaVaultTwoTierHDThumbnailReplacement() throws {
+        let vaultDir = tempDir.appendingPathComponent("vault", isDirectory: true)
+        let vault = LocalMediaVault(rootURL: vaultDir)
+        let hash = "0123456789abcdef0123456789abcdef"
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let lowImg = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 120), format: fmt).image { ctx in
+            UIColor.gray.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
+        }
+        let lowData = try XCTUnwrap(lowImg.jpegData(compressionQuality: 0.7))
+
+        vault.storePersistentThumb(data: lowData, for: hash, sync: true)
+        XCTAssertTrue(vault.hasPersistentThumb(for: hash))
+        XCTAssertFalse(vault.hasPersistentHDThumb(for: hash))
+        XCTAssertNil(vault.loadPersistentHDThumb(for: hash))
+        XCTAssertNotNil(vault.loadPersistentThumb(for: hash, maxPixel: 360))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vault.persistentThumbURL(for: hash).path))
+
+        let hiImg = UIGraphicsImageRenderer(size: CGSize(width: 1620, height: 1080), format: fmt).image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1620, height: 1080))
+        }
+        let hiJPEG = try XCTUnwrap(hiImg.jpegData(compressionQuality: 0.85))
+        let hiEncoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: hiJPEG))
+
+        vault.storePersistentHDThumb(data: hiEncoded.data, isHEIC: hiEncoded.isHEIC, for: hash, sync: true)
+        XCTAssertTrue(vault.hasPersistentThumb(for: hash))
+        XCTAssertTrue(vault.hasPersistentHDThumb(for: hash))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vault.persistentThumbURL(for: hash).path))
+
+        let gridThumb = try XCTUnwrap(vault.loadPersistentThumb(for: hash, maxPixel: 360))
+        XCTAssertLessThanOrEqual(max(gridThumb.cgImage!.width, gridThumb.cgImage!.height), 360)
+        let hdThumb = try XCTUnwrap(vault.loadPersistentHDThumb(for: hash, maxPixel: 1620))
+        XCTAssertEqual(hdThumb.cgImage?.width, 1620)
+        XCTAssertEqual(hdThumb.cgImage?.height, 1080)
+
+        // Low-res write must NOT downgrade or recreate .jpg once HD exists
+        vault.storePersistentThumb(data: lowData, for: hash, sync: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vault.persistentThumbURL(for: hash).path))
+        XCTAssertTrue(vault.hasPersistentHDThumb(for: hash))
+
+        // Cleanup removes all tiers
+        vault.deletePersistentThumb(for: hash, sync: true)
+        XCTAssertFalse(vault.hasPersistentThumb(for: hash))
+        XCTAssertFalse(vault.hasPersistentHDThumb(for: hash))
+        XCTAssertNil(vault.persistentHDThumbURL(for: hash))
+    }
+
+    func testPollStatusWireParity() {
+        var rsp = Data(repeating: 0, count: 16)
+        rsp[0] = 0x07; rsp[1] = 0x00; rsp[2] = 0x00; rsp[3] = 0x00 // changeSeq = 7
+        rsp[4] = 0x2A; rsp[5] = 0x00; rsp[6] = 0x00; rsp[7] = 0x00 // sd1 = 42
+        rsp[8] = 0x05; rsp[9] = 0x00; rsp[10] = 0x00; rsp[11] = 0x00 // sd2 = 5
+        rsp[12] = 0x05; // shotSettling | busy
+        let decoded = GalleryProtocol.decodeStatusResponse(rsp)
+        XCTAssertEqual(decoded?.changeSeq, 7)
+        XCTAssertEqual(decoded?.sd1Count, 42)
+        XCTAssertEqual(decoded?.sd2Count, 5)
+        XCTAssertEqual(decoded?.isShotSettling, true)
+        XCTAssertEqual(decoded?.isScanActive, false)
+        XCTAssertEqual(decoded?.isBusy, true)
+    }
+
+    func testGridScrubSelectionRangeAndDeselect() {
+        let hashes = (0..<8).map { "h\($0)" }
+        var state = GridScrubSelectionState()
+
+        // Start with h0 already selected; scrub forward h2 -> h5
+        var sel: Set<String> = ["h0"]
+        sel = state.begin(at: 2, orderedHashes: hashes, currentSelection: sel)
+        XCTAssertEqual(state.mode, .selecting)
+        XCTAssertEqual(sel, ["h0", "h2"])
+
+        sel = state.update(to: 5, orderedHashes: hashes)
+        XCTAssertEqual(sel, ["h0", "h2", "h3", "h4", "h5"])
+
+        // Reverse drag back to h3 -> h4, h5 cleanly unselected while h0 stays untouched!
+        sel = state.update(to: 3, orderedHashes: hashes)
+        XCTAssertEqual(sel, ["h0", "h2", "h3"])
+        state.end()
+
+        // Start on already-selected h3 -> enters deselecting mode; drag h3 -> h2 unselects both
+        sel = state.begin(at: 3, orderedHashes: hashes, currentSelection: sel)
+        XCTAssertEqual(state.mode, .deselecting)
+        XCTAssertEqual(sel, ["h0", "h2"])
+
+        sel = state.update(to: 2, orderedHashes: hashes)
+        XCTAssertEqual(sel, ["h0"])
+        state.end()
+    }
+}

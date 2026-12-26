@@ -500,6 +500,8 @@ private struct SettingsTabView: View {
     @ObservedObject private var galleryStore = GalleryStore.shared
     @State private var showForgetConfirm = false
     @State private var showClearCacheConfirm = false
+    @State private var showClearThumbsConfirm = false
+    @State private var showDisableThumbsConfirm = false
     @State private var copiedBanner = false
 
     private var lang: AppLanguage { manager.appLanguage }
@@ -508,6 +510,7 @@ private struct SettingsTabView: View {
         NavigationStack {
             List {
                 cameraPermissionsSection
+                galleryCollectionsSection
                 galleryCacheSection
                 appearanceLanguageSection
                 developerSection
@@ -519,18 +522,48 @@ private struct SettingsTabView: View {
                 galleryStore.refreshCacheSize()
             }
             .confirmationDialog(
-                lang.t("Clear gallery cache?", "清空相册本地缓存？"),
+                lang.t("Clear temporary preview cache?", "清空临时预览缓存？"),
                 isPresented: $showClearCacheConfirm,
                 titleVisibility: .visible
             ) {
-                Button(lang.t("Clear Cache", "清空缓存"), role: .destructive) {
+                Button(lang.t("Clear Preview Cache", "清空临时预览缓存"), role: .destructive) {
                     galleryStore.clearCache()
                 }
                 Button(lang.t("Cancel", "取消"), role: .cancel) {}
             } message: {
                 Text(lang.t(
-                    "Only local cached previews and photo details on your iPhone will be cleared. Photos on your camera are untouched.",
-                    "仅清除手机本地缓存的预览图和照片信息，不会删除相机存储卡内的原片。"
+                    "Only temporary full-screen previews are cleared. Saved thumbnails, Favorites, Collections, and downloaded photos stay untouched.",
+                    "仅清除临时大图预览缓存，已保留的缩略图、收藏集和已下载原图不会被删除。"
+                ))
+            }
+            .confirmationDialog(
+                lang.t("Clear camera browsing thumbnails?", "清除已缓存的相机缩略图？"),
+                isPresented: $showClearThumbsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(lang.t("Clear Browsing Thumbnails", "清除浏览缩略图"), role: .destructive) {
+                    galleryStore.clearCameraOnlyPersistentThumbnails()
+                }
+                Button(lang.t("Cancel", "取消"), role: .cancel) {}
+            } message: {
+                Text(lang.t(
+                    "Thumbnails for Favorites, Collections, and downloaded photos are kept.",
+                    "个人收藏、收藏集及已下载照片的缩略图仍会保留。"
+                ))
+            }
+            .confirmationDialog(
+                lang.t("Also clear existing browsing thumbnails?", "同时清除已有浏览缩略图？"),
+                isPresented: $showDisableThumbsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(lang.t("Clear Existing Thumbnails", "清除已有缩略图"), role: .destructive) {
+                    galleryStore.clearCameraOnlyPersistentThumbnails()
+                }
+                Button(lang.t("Keep Existing Only", "保留现有缩略图"), role: .cancel) {}
+            } message: {
+                Text(lang.t(
+                    "New camera thumbnails will no longer be saved to disk. Favorites and downloaded photos remain intact.",
+                    "之后不再持久保存新的浏览缩略图；收藏集与已下载照片不受影响。"
                 ))
             }
             .confirmationDialog(
@@ -586,19 +619,98 @@ private struct SettingsTabView: View {
         }
     }
 
+    private var galleryCollectionsSection: some View {
+        Section {
+            Toggle(lang.t("Live Auto-Update While Shooting", "边拍边自动更新相册"), isOn: $galleryStore.liveAutoSync)
+            Toggle(lang.t("Auto-Copy on Favorite", "收藏时自动拷贝副本"), isOn: $galleryStore.autoCopyOnFavorite)
+            if galleryStore.autoCopyOnFavorite {
+                Picker(lang.t("Auto-Copy Format", "自动拷贝格式"), selection: $galleryStore.autoCopyPreferRAW) {
+                    Text(lang.t("JPEG (Recommended)", "JPEG（推荐）")).tag(false)
+                    Text(lang.t("RAW (.RW2)", "RAW (.RW2)")).tag(true)
+                }
+            }
+        } header: {
+            Text(lang.t("Collections", "收藏集"))
+        } footer: {
+            Text(lang.t(
+                "Un-downloaded photos added to Favorites or Collections are automatically copied inside Luminol for offline viewing. Only tapping Download saves to Apple Photos.",
+                "将未下载的照片加入收藏或收藏集时，会自动拷贝一份保存在 App 内供离线回看；只有点击「下载」才会存入系统相册。"
+            ))
+        }
+    }
+
     private var galleryCacheSection: some View {
-        Section(lang.t("Gallery Cache", "相册缓存")) {
-            LabeledContent(lang.t("Cached Previews & Thumbs", "本地缩略图与预览缓存")) {
-                Text(formatByteCount(UInt32(min(Int64(UInt32.max), max(0, galleryStore.cacheSizeBytes)))))
+        Section {
+            Toggle(
+                lang.t("Keep Streamed Thumbnails", "保留已浏览缩略图"),
+                isOn: Binding(
+                    get: { galleryStore.keepStreamedThumbnails },
+                    set: { newVal in
+                        galleryStore.keepStreamedThumbnails = newVal
+                        if !newVal && galleryStore.storageBreakdown.persistentThumbsBytes > 0 {
+                            showDisableThumbsConfirm = true
+                        }
+                    }
+                )
+            )
+
+            if galleryStore.keepStreamedThumbnails {
+                Toggle(
+                    lang.t("Save HD Thumbnails (1080p HEIC)", "保存高清缩略图（1080p HEIC）"),
+                    isOn: $galleryStore.saveHDThumbnails
+                )
+            }
+
+            LabeledContent(lang.t("Saved Thumbnails", "已保留缩略图")) {
+                Text(formatByteCount64(galleryStore.storageBreakdown.persistentThumbsBytes))
                     .font(.system(.subheadline, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
+            LabeledContent(lang.t("In-App Collection Copies", "收藏集本地副本")) {
+                Text(formatByteCount64(galleryStore.storageBreakdown.vaultOriginalsBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent(lang.t("Temporary Preview Cache", "临时预览缓存")) {
+                Text(formatByteCount64(galleryStore.storageBreakdown.ephemeralCacheBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            if galleryStore.storageBreakdown.orphanedDeletedThumbCount > 0 {
+                Button(role: .destructive) {
+                    galleryStore.cleanOrphanedDeletedThumbnails()
+                } label: {
+                    Label(
+                        lang.t(
+                            "Clean Deleted-Camera Thumbnails (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))",
+                            "清理已删相机孤立缩略图 (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))"
+                        ),
+                        systemImage: "sparkles"
+                    )
+                }
+            }
+
             Button(role: .destructive) {
                 showClearCacheConfirm = true
             } label: {
-                Label(lang.t("Clear Gallery Cache", "清空相册缓存"), systemImage: "trash")
+                Label(lang.t("Clear Temporary Previews", "清空临时预览缓存"), systemImage: "trash")
             }
-            .disabled(galleryStore.cacheSizeBytes == 0)
+            .disabled(galleryStore.storageBreakdown.ephemeralCacheBytes == 0)
+
+            Button(role: .destructive) {
+                showClearThumbsConfirm = true
+            } label: {
+                Label(lang.t("Clear Browsing Thumbnails", "清除浏览缩略图"), systemImage: "photo.badge.minus")
+            }
+            .disabled(galleryStore.storageBreakdown.persistentThumbsBytes == 0)
+        } header: {
+            Text(lang.t("Gallery Storage & Cache", "相册存储与缓存"))
+        } footer: {
+            Text(lang.t(
+                "Low-res thumbnails load first for instant browsing. When HD Thumbnails (1080p HEIC) is on, viewed or saved photos replace low-res thumbnails with 1620×1080 HEIC (~170 MB per 1,000 photos) without auto-eviction.",
+                "浏览时先快速加载低清缩略图；开启「高清缩略图（1080p HEIC）」后，已查看或已保存的照片会自动替换为 1620×1080 HEIC（约 170 MB / 1000 张）并长期保留不自动删除。"
+            ))
         }
     }
 

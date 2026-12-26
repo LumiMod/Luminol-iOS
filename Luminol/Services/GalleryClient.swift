@@ -7,6 +7,7 @@ enum GalleryClientError: LocalizedError {
     case socketIO(Int32)
     case protocolError(String)
     case serverStatus(UInt8)
+    case protectedOnCamera
     case cancelled
     case timeout
 
@@ -16,9 +17,16 @@ enum GalleryClientError: LocalizedError {
         case .connectFailed:           return "Unable to connect to camera"
         case .socketIO:                return "Network connection interrupted"
         case .protocolError:           return "Unexpected response from camera"
+        case .protectedOnCamera:       return "This photo is protected on the camera and cannot be deleted"
         case .serverStatus(let st):
             if st == GalleryProtocol.Status.busy.rawValue {
                 return "Camera is busy, please try again"
+            }
+            if st == GalleryProtocol.Status.protected.rawValue {
+                return "This photo is protected on the camera and cannot be deleted"
+            }
+            if st == GalleryProtocol.Status.unsup.rawValue {
+                return "Camera firmware does not support this operation"
             }
             return "Camera could not complete the request"
         case .cancelled:               return "Transfer cancelled"
@@ -337,6 +345,71 @@ final class GalleryClient: @unchecked Sendable {
                     )
                     let active = frame.payload.count >= 2 && frame.payload[frame.payload.startIndex + 1] != 0
                     cont.resume(returning: active)
+                } catch {
+                    self.handleFatalIfNeeded(error)
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Sends a 44-byte verified delete request (`GAL_CMD_DELETE`) matching exact
+    /// `(objID, slotIndex, mediaType, jpgSize, rawSize, dirName, stem)` on camera.
+    /// Rejects protected (`S5_DIR_ATTR_RDONLY`) files safely.
+    func deleteCameraItem(
+        _ item: CameraPhotoItem,
+        mask: GalleryProtocol.DeleteMask = .all
+    ) async throws -> GalleryProtocol.DeleteResponse {
+        try await withCheckedThrowingContinuation { cont in
+            ioQueue.async {
+                do {
+                    let reqID = self.allocReqID()
+                    let payload = GalleryProtocol.encodeDeletePayload(item: item, mask: mask)
+                    let frame = try self.sendAndWaitResponse(
+                        cmd: .delete,
+                        reqID: reqID,
+                        payload: payload,
+                        expected: .delete,
+                        timeoutSec: 8.0
+                    )
+                    guard let rsp = GalleryProtocol.decodeDeleteResponse(frame.payload) else {
+                        throw GalleryClientError.protocolError("Invalid RSP_DELETE")
+                    }
+                    guard rsp.status == GalleryProtocol.Status.ok.rawValue else {
+                        if rsp.status == GalleryProtocol.Status.protected.rawValue {
+                            throw GalleryClientError.protectedOnCamera
+                        }
+                        throw GalleryClientError.serverStatus(rsp.status)
+                    }
+                    cont.resume(returning: rsp)
+                } catch GalleryClientError.serverStatus(let st)
+                    where st == GalleryProtocol.Status.protected.rawValue {
+                    cont.resume(throwing: GalleryClientError.protectedOnCamera)
+                } catch {
+                    self.handleFatalIfNeeded(error)
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Lightweight live-sync status poll (`GAL_CMD_POLL_STATUS`, 16-byte response).
+    func pollStatus() async throws -> GalleryProtocol.StatusResponse {
+        try await withCheckedThrowingContinuation { cont in
+            ioQueue.async {
+                do {
+                    let reqID = self.allocReqID()
+                    let frame = try self.sendAndWaitResponse(
+                        cmd: .pollStatus,
+                        reqID: reqID,
+                        payload: Data(),
+                        expected: .status,
+                        timeoutSec: 3.0
+                    )
+                    guard let rsp = GalleryProtocol.decodeStatusResponse(frame.payload) else {
+                        throw GalleryClientError.protocolError("Invalid RSP_STATUS")
+                    }
+                    cont.resume(returning: rsp)
                 } catch {
                     self.handleFatalIfNeeded(error)
                     cont.resume(throwing: error)

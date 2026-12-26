@@ -6,6 +6,7 @@ import UIKit
 /// Detailed photo EXIF parameters + interactive Apple Maps GPS location inspector.
 struct PhotoInspectorSheet: View {
     let item: CameraPhotoItem
+    let asset: LibraryAsset?
     let metadata: PhotoExifMetadata?
     let lang: AppLanguage
 
@@ -20,8 +21,9 @@ struct PhotoInspectorSheet: View {
     @State private var didRefineGeocode = false
     @State private var geocoder = CLGeocoder()
 
-    init(item: CameraPhotoItem, metadata: PhotoExifMetadata?, lang: AppLanguage) {
+    init(item: CameraPhotoItem, asset: LibraryAsset? = nil, metadata: PhotoExifMetadata?, lang: AppLanguage) {
         self.item = item
+        self.asset = asset
         self.metadata = metadata
         self.lang = lang
         let hasCoord = metadata?.coordinate != nil
@@ -328,6 +330,41 @@ struct PhotoInspectorSheet: View {
             }
             if item.rawSize > 0 {
                 LabeledContent("RAW", value: "\(item.rawFileName) (\(formatByteCount(item.rawSize)))")
+            }
+            if let asset {
+                if asset.downloadedToPhotos {
+                    LabeledContent(lang.t("Apple Photos", "系统相册")) {
+                        Label(lang.t("Saved", "已保存"), systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+                if asset.vaultCopyState == .ready {
+                    LabeledContent(lang.t("In-App Copy", "App 本地副本")) {
+                        Label(lang.t("Available Offline", "离线可用"), systemImage: "arrow.down.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.cyan)
+                    }
+                } else if asset.vaultCopyState == .queued {
+                    LabeledContent(lang.t("In-App Copy", "App 本地副本")) {
+                        Text(lang.t("Queued for Camera", "待连接相机拷贝"))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if asset.cameraStatus == .deletedOnCamera {
+                    LabeledContent(lang.t("Camera Status", "相机状态")) {
+                        Text(lang.t("Deleted on Camera", "相机内已删除"))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } else if asset.isProtected {
+                    LabeledContent(lang.t("Camera Status", "相机状态")) {
+                        Label(lang.t("Protected", "已加锁保护"), systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.yellow)
+                    }
+                }
             }
         }
     }

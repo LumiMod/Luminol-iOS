@@ -27,6 +27,13 @@
 		A10000180000000000000001 /* PhotoViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000230000000000000001 /* PhotoViewerView.swift */; };
 		A10000190000000000000001 /* PhotoInspectorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* PhotoInspectorSheet.swift */; };
 		A10000200000000000000001 /* GalleryProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* GalleryProtocolTests.swift */; };
+		A10000210000000000000001 /* LibraryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* LibraryModels.swift */; };
+		A10000220000000000000001 /* LocalMediaVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000270000000000000001 /* LocalMediaVault.swift */; };
+		A10000230000000000000001 /* LibraryDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000280000000000000001 /* LibraryDatabase.swift */; };
+		A10000240000000000000001 /* CollectionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000290000000000000001 /* CollectionsView.swift */; };
+		A10000250000000000000001 /* CollectionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000300000000000000001 /* CollectionDetailView.swift */; };
+		A10000260000000000000001 /* LibraryStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000310000000000000001 /* LibraryStoreTests.swift */; };
+		A10000270000000000000001 /* GridScrubSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000320000000000000001 /* GridScrubSelection.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -65,6 +72,13 @@
 		A20000230000000000000001 /* PhotoViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoViewerView.swift; sourceTree = "<group>"; };
 		A20000240000000000000001 /* PhotoInspectorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoInspectorSheet.swift; sourceTree = "<group>"; };
 		A20000250000000000000001 /* GalleryProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryProtocolTests.swift; sourceTree = "<group>"; };
+		A20000260000000000000001 /* LibraryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModels.swift; sourceTree = "<group>"; };
+		A20000270000000000000001 /* LocalMediaVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaVault.swift; sourceTree = "<group>"; };
+		A20000280000000000000001 /* LibraryDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryDatabase.swift; sourceTree = "<group>"; };
+		A20000290000000000000001 /* CollectionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionsView.swift; sourceTree = "<group>"; };
+		A20000300000000000000001 /* CollectionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionDetailView.swift; sourceTree = "<group>"; };
+		A20000310000000000000001 /* LibraryStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStoreTests.swift; sourceTree = "<group>"; };
+		A20000320000000000000001 /* GridScrubSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GridScrubSelection.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -124,6 +138,7 @@
 			children = (
 				A20000030000000000000001 /* GeotagModels.swift */,
 				A20000170000000000000001 /* GalleryModels.swift */,
+				A20000260000000000000001 /* LibraryModels.swift */,
 				A20000150000000000000001 /* Localization.swift */,
 			);
 			path = Models;
@@ -136,6 +151,8 @@
 				A20000050000000000000001 /* BLEGeotagManager.swift */,
 				A20000180000000000000001 /* BUDPReceiver.swift */,
 				A20000190000000000000001 /* GalleryImageCache.swift */,
+				A20000270000000000000001 /* LocalMediaVault.swift */,
+				A20000280000000000000001 /* LibraryDatabase.swift */,
 				A20000200000000000000001 /* GalleryClient.swift */,
 				A20000210000000000000001 /* GalleryStore.swift */,
 			);
@@ -147,6 +164,9 @@
 			children = (
 				A20000060000000000000001 /* ContentView.swift */,
 				A20000220000000000000001 /* GalleryTabView.swift */,
+				A20000290000000000000001 /* CollectionsView.swift */,
+				A20000300000000000000001 /* CollectionDetailView.swift */,
+				A20000320000000000000001 /* GridScrubSelection.swift */,
 				A20000230000000000000001 /* PhotoViewerView.swift */,
 				A20000240000000000000001 /* PhotoInspectorSheet.swift */,
 			);
@@ -158,6 +178,7 @@
 			children = (
 				A20000090000000000000001 /* GeotagProtocolTests.swift */,
 				A20000250000000000000001 /* GalleryProtocolTests.swift */,
+				A20000310000000000000001 /* LibraryStoreTests.swift */,
 			);
 			path = LuminolTests;
 			sourceTree = "<group>";
@@ -273,11 +294,17 @@
 				A10000060000000000000001 /* ContentView.swift in Sources */,
 				A10000110000000000000001 /* GalleryProtocol.swift in Sources */,
 				A10000120000000000000001 /* GalleryModels.swift in Sources */,
+				A10000210000000000000001 /* LibraryModels.swift in Sources */,
 				A10000130000000000000001 /* BUDPReceiver.swift in Sources */,
 				A10000140000000000000001 /* GalleryImageCache.swift in Sources */,
+				A10000220000000000000001 /* LocalMediaVault.swift in Sources */,
+				A10000230000000000000001 /* LibraryDatabase.swift in Sources */,
 				A10000150000000000000001 /* GalleryClient.swift in Sources */,
 				A10000160000000000000001 /* GalleryStore.swift in Sources */,
 				A10000170000000000000001 /* GalleryTabView.swift in Sources */,
+				A10000240000000000000001 /* CollectionsView.swift in Sources */,
+				A10000250000000000000001 /* CollectionDetailView.swift in Sources */,
+				A10000270000000000000001 /* GridScrubSelection.swift in Sources */,
 				A10000180000000000000001 /* PhotoViewerView.swift in Sources */,
 				A10000190000000000000001 /* PhotoInspectorSheet.swift in Sources */,
 			);
@@ -289,6 +316,7 @@
 			files = (
 				A10000080000000000000001 /* GeotagProtocolTests.swift in Sources */,
 				A10000200000000000000001 /* GalleryProtocolTests.swift in Sources */,
+				A10000260000000000000001 /* LibraryStoreTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

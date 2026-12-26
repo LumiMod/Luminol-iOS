@@ -1,45 +1,55 @@
 import SwiftUI
 import UIKit
 
-/// Full-screen streaming photo viewer backed by a viewport-only `UIPageViewController`
-/// (renders ONLY the visible photo + transient swipe neighbor, never all 1,000+ pages!)
-/// with native `UIScrollView` pinch-to-zoom, live BUDP progressive preview, EXIF HUD, and Map inspector.
+/// Full-screen streaming & offline photo viewer backed by a viewport-only `UIPageViewController`
+/// (O(1) memory even for 10,000+ photos) with pinch-to-zoom, swipe-to-dismiss, live BUDP progressive
+/// preview, instant offline Vault/Photos rendering, 1-tap JPG download (+ optional JPG+RAW / RAW),
+/// Favorites with auto-copy, and two-step confirmed camera deletion.
 struct PhotoViewerView: View {
     @ObservedObject var store: GalleryStore
-    let items: [CameraPhotoItem]
     let lang: AppLanguage
 
+    @State private var viewerItems: [LibraryAsset]
     @State private var currentIndex: Int
     @State private var showChrome = true
     @State private var showInspector = false
-    @State private var showDownloadOptions = false
+    @State private var showAddToCollection = false
+    @State private var pendingDeleteAssets: [LibraryAsset] = []
     @State private var shareURL: URL? = nil
     @State private var isPreparingShare = false
     @State private var dismissDragOffset: CGSize = .zero
     @State private var isDismissDragging = false
+    @State private var pagerResetToken: Int = 0
 
     @Environment(\.dismiss) private var dismiss
 
-    init(store: GalleryStore, items: [CameraPhotoItem], initialKey: String, lang: AppLanguage) {
+    init(store: GalleryStore, items: [LibraryAsset], initialHash: String, lang: AppLanguage) {
         self.store = store
-        self.items = items
         self.lang = lang
-        let idx = items.firstIndex(where: { $0.cacheKey == initialKey }) ?? 0
+        self._viewerItems = State(initialValue: items)
+        let idx = items.firstIndex(where: { $0.assetHash == initialHash }) ?? 0
         self._currentIndex = State(initialValue: idx)
     }
 
-    private var currentItem: CameraPhotoItem? {
-        guard !items.isEmpty else { return nil }
-        return items[max(0, min(items.count - 1, currentIndex))]
+    private var currentAsset: LibraryAsset? {
+        guard !viewerItems.isEmpty else { return nil }
+        let raw = viewerItems[max(0, min(viewerItems.count - 1, currentIndex))]
+        // Always read freshest state from store so heart/download/copy badges react immediately
+        return store.asset(for: raw.assetHash) ?? raw
     }
 
     private var currentMeta: PhotoExifMetadata? {
-        guard let item = currentItem else { return nil }
-        return store.metadataByKey[item.cacheKey]
+        guard let asset = currentAsset else { return nil }
+        return store.metadataByKey[asset.assetHash]
     }
 
     private var dismissDragProgress: CGFloat {
         min(1.0, max(0.0, dismissDragOffset.height / 240.0))
+    }
+
+    private var canDeleteCurrentOnCamera: Bool {
+        guard let a = currentAsset else { return false }
+        return store.connectionState.isConnected && store.cameraSupportsDelete && store.isAssetLiveOnCamera(a.assetHash)
     }
 
     var body: some View {
@@ -47,8 +57,9 @@ struct PhotoViewerView: View {
             Color.black.ignoresSafeArea()
 
             ViewportPhotoPager(
-                items: items,
+                items: viewerItems,
                 currentIndex: $currentIndex,
+                resetToken: pagerResetToken,
                 previewImages: store.previewImages,
                 thumbnails: store.thumbnails,
                 onSingleTap: {
@@ -79,6 +90,33 @@ struct PhotoViewerView: View {
             if showChrome {
                 VStack(spacing: 0) {
                     topBar
+                    if let newHash = store.latestArrivedAssetHash,
+                       newHash != currentAsset?.assetHash,
+                       let newest = store.allPhotosDisplayAssets.first(where: { $0.assetHash == newHash }) {
+                        Button {
+                            let updatedList = store.allPhotosDisplayAssets
+                            viewerItems = updatedList
+                            if let idx = updatedList.firstIndex(where: { $0.assetHash == newest.assetHash }) {
+                                currentIndex = idx
+                                pagerResetToken += 1
+                                store.openViewerAsset(newest, in: updatedList)
+                            }
+                            store.clearLatestArrivedHint()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "camera.shutter.button")
+                                    .font(.caption.weight(.semibold))
+                                Text(lang.t("New photo · View", "新拍照片 · 点击查看"))
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                        }
+                        .padding(.top, 4)
+                    }
                     Spacer()
                     if let msg = store.bannerMessage {
                         Text(msg)
@@ -102,23 +140,29 @@ struct PhotoViewerView: View {
         }
         .statusBarHidden(!showChrome)
         .onAppear {
-            if let it = currentItem {
-                store.openViewerItem(it, in: items)
+            if let a = currentAsset {
+                store.openViewerAsset(a, in: viewerItems)
             }
         }
         .onChange(of: currentIndex) { _ in
-            if let it = currentItem {
-                store.openViewerItem(it, in: items)
+            if let a = currentAsset {
+                store.openViewerAsset(a, in: viewerItems)
             }
         }
         .onDisappear {
             store.closeViewer()
         }
         .sheet(isPresented: $showInspector) {
-            if let it = currentItem {
-                PhotoInspectorSheet(item: it, metadata: currentMeta, lang: lang)
+            if let a = currentAsset {
+                let liveItem = a.toCameraPhotoItem(liveRef: store.liveRef(for: a.assetHash))
+                PhotoInspectorSheet(item: liveItem, asset: a, metadata: currentMeta, lang: lang)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: $showAddToCollection) {
+            if let a = currentAsset {
+                AddToCollectionSheet(store: store, assets: [a], lang: lang)
             }
         }
         .sheet(
@@ -134,30 +178,22 @@ struct PhotoViewerView: View {
                 ActivityShareSheet(items: [url])
             }
         }
-        .confirmationDialog(
-            lang.t("Download to Photos", "下载并保存到系统相册"),
-            isPresented: $showDownloadOptions,
-            titleVisibility: .visible
-        ) {
-            if let it = currentItem {
-                if it.mediaType.hasJPEG {
-                    Button(lang.t(
-                        "Download JPEG (\(formatByteCount(it.jpgSize)))",
-                        "下载原图 JPEG (\(formatByteCount(it.jpgSize)))"
-                    )) {
-                        store.downloadAndSave(items: [it], preferRAW: false, lang: lang)
-                    }
-                }
-                if it.mediaType.hasRAW {
-                    Button(lang.t(
-                        "Download RAW (\(formatByteCount(it.rawSize)))",
-                        "下载原图 RAW (\(formatByteCount(it.rawSize)))"
-                    )) {
-                        store.downloadAndSave(items: [it], preferRAW: true, lang: lang)
+        .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
+            Task {
+                let deleted = Set(await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang))
+                guard !deleted.isEmpty else { return }
+                let remaining = viewerItems.filter { !deleted.contains($0.assetHash) }
+                if remaining.isEmpty {
+                    dismiss()
+                } else {
+                    viewerItems = remaining
+                    currentIndex = min(currentIndex, remaining.count - 1)
+                    pagerResetToken += 1
+                    if let next = currentAsset {
+                        store.openViewerAsset(next, in: remaining)
                     }
                 }
             }
-            Button(lang.t("Cancel", "取消"), role: .cancel) {}
         }
     }
 
@@ -177,12 +213,12 @@ struct PhotoViewerView: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                if let it = currentItem {
+                if let a = currentAsset {
                     HStack(spacing: 6) {
-                        Text(it.primaryFileName)
+                        Text(a.primaryFileName)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                        if let badge = it.mediaType.badgeText {
+                        if let badge = a.mediaType.badgeText {
                             Text(badge)
                                 .font(.system(size: 10, weight: .bold))
                                 .padding(.horizontal, 5)
@@ -191,16 +227,30 @@ struct PhotoViewerView: View {
                                 .foregroundStyle(.black)
                                 .clipShape(Capsule())
                         }
+                        if a.isProtected && store.isAssetLiveOnCamera(a.assetHash) {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.yellow)
+                        }
                     }
-                    Text("\(currentIndex + 1) / \(items.count)  ·  \(it.slotLabel)")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.75))
+                    HStack(spacing: 4) {
+                        Text("\(currentIndex + 1) / \(viewerItems.count)  ·  \(a.slotLabel)")
+                        if a.cameraStatus == .deletedOnCamera {
+                            Text("· " + lang.t("Local Copy", "仅本地"))
+                                .foregroundStyle(.orange)
+                        } else if !store.isAssetLiveOnCamera(a.assetHash) && a.isLocallyAvailable {
+                            Text("· " + lang.t("Offline", "离线可用"))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
                 }
             }
 
             Spacer()
 
-            if let it = currentItem, store.streamingKey == it.cacheKey {
+            if let a = currentAsset, store.streamingKey == a.assetHash {
                 HStack(spacing: 6) {
                     ProgressView()
                         .tint(.white)
@@ -213,6 +263,52 @@ struct PhotoViewerView: View {
                 .padding(.vertical, 6)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
+            } else if let a = currentAsset {
+                Menu {
+                    Button {
+                        showAddToCollection = true
+                    } label: {
+                        Label(lang.t("Add to Collection...", "添加到收藏集..."), systemImage: "folder.badge.plus")
+                    }
+
+                    if a.mediaType == .rawJpeg {
+                        Divider()
+                        Button {
+                            store.downloadAndSave(assets: [a], format: .jpgAndRaw, lang: lang)
+                        } label: {
+                            Label(
+                                lang.t("Download JPG + RAW", "下载 JPG + RAW"),
+                                systemImage: "square.stack.3d.down.right"
+                            )
+                        }
+                    }
+                    if a.mediaType.hasRAW {
+                        Button {
+                            store.downloadAndSave(assets: [a], format: .rawOnly, lang: lang)
+                        } label: {
+                            Label(
+                                lang.t("Download RAW (\(formatByteCount64(Int64(a.rawSize))))", "仅下载 RAW (\(formatByteCount64(Int64(a.rawSize))))"),
+                                systemImage: "doc.badge.arrow.up"
+                            )
+                        }
+                    }
+
+                    if a.vaultCopyState == .ready && a.vaultRelPath != nil {
+                        Divider()
+                        Button(role: .destructive) {
+                            store.removeLocalVaultCopy(for: a)
+                        } label: {
+                            Label(lang.t("Remove In-App Copy", "移除 App 本地副本"), systemImage: "iphone.slash")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -228,7 +324,7 @@ struct PhotoViewerView: View {
         )
     }
 
-    // MARK: - Bottom EXIF HUD + Action Bar
+    // MARK: - Bottom EXIF HUD + 5-Button Action Bar
 
     private var bottomBar: some View {
         VStack(spacing: 10) {
@@ -266,33 +362,57 @@ struct PhotoViewerView: View {
             }
 
             HStack(spacing: 0) {
+                // 1. Info & Map
                 Button {
                     showInspector = true
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: currentMeta?.hasGPS == true ? "info.circle.fill" : "info.circle")
                             .font(.title3)
-                        Text(lang.t("Info & Map", "参数与位置"))
+                        Text(lang.t("Info", "参数"))
                             .font(.caption2)
                     }
                     .frame(maxWidth: .infinity)
                     .foregroundStyle(.white)
                 }
 
+                // 2. Favorite (auto-copies inside Luminol, NEVER pollutes Apple Photos!)
                 Button {
-                    guard let it = currentItem else { return }
-                    if it.mediaType == .rawJpeg {
-                        showDownloadOptions = true
-                    } else {
-                        store.downloadAndSave(items: [it], preferRAW: it.mediaType == .raw, lang: lang)
-                    }
+                    guard let a = currentAsset else { return }
+                    _ = store.toggleFavorite(for: a)
                 } label: {
                     VStack(spacing: 4) {
-                        let isSaved = currentItem.map { store.savedKeys.contains($0.cacheKey) } ?? false
+                        let isFav = currentAsset?.isFavorited == true
+                        let isCopying = currentAsset.map { store.activeBackgroundCopyHash == $0.assetHash } ?? false
+                        ZStack {
+                            Image(systemName: isFav ? "heart.fill" : "heart")
+                                .font(.title3)
+                                .foregroundStyle(isFav ? .red : .white)
+                            if isCopying {
+                                ProgressView()
+                                    .scaleEffect(0.6)
+                                    .tint(.white)
+                                    .offset(x: 12, y: -10)
+                            }
+                        }
+                        Text(isFav ? lang.t("Favorited", "已收藏") : lang.t("Favorite", "收藏"))
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+
+                // 3. Default 1-Tap Download JPG (NO confirmation prompt!)
+                Button {
+                    guard let a = currentAsset else { return }
+                    store.downloadAndSave(assets: [a], format: .jpg, lang: lang)
+                } label: {
+                    VStack(spacing: 4) {
+                        let isSaved = currentAsset?.downloadedToPhotos == true
                         Image(systemName: isSaved ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                             .font(.title3)
                             .foregroundStyle(isSaved ? .green : .white)
-                        Text(isSaved ? lang.t("Saved", "已保存") : lang.t("Download", "下载原图"))
+                        Text(isSaved ? lang.t("Saved", "已保存") : lang.t("Download", "下载"))
                             .font(.caption2)
                             .foregroundStyle(.white)
                     }
@@ -300,15 +420,16 @@ struct PhotoViewerView: View {
                 }
                 .disabled(store.downloadTask != nil)
 
+                // 4. Share (offline or online)
                 Button {
-                    guard let it = currentItem, !isPreparingShare else { return }
-                    let expectedKey = it.cacheKey
+                    guard let a = currentAsset, !isPreparingShare else { return }
+                    let expectedHash = a.assetHash
                     isPreparingShare = true
                     Task {
-                        let url = await store.prepareShareFile(for: it)
+                        let url = await store.prepareShareFile(for: a)
                         isPreparingShare = false
                         if let url {
-                            if currentItem?.cacheKey == expectedKey {
+                            if currentAsset?.assetHash == expectedHash {
                                 shareURL = url
                             } else {
                                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
@@ -330,6 +451,24 @@ struct PhotoViewerView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .foregroundStyle(.white)
+                }
+
+                // 5. Delete from Camera (only active when online + camera supports delete)
+                if canDeleteCurrentOnCamera {
+                    Button {
+                        guard let a = currentAsset else { return }
+                        pendingDeleteAssets = [a]
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "trash")
+                                .font(.title3)
+                                .foregroundStyle(currentAsset?.isProtected == true ? .gray : .red)
+                            Text(lang.t("Delete", "删相机"))
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
                 }
             }
             .padding(.top, 4)
@@ -372,8 +511,9 @@ struct PhotoViewerView: View {
 // MARK: - Viewport-Only UIPageViewController (O(1) memory even for 10,000+ photos!)
 
 private struct ViewportPhotoPager: UIViewControllerRepresentable {
-    let items: [CameraPhotoItem]
+    let items: [LibraryAsset]
     @Binding var currentIndex: Int
+    let resetToken: Int
     let previewImages: [String: UIImage]
     let thumbnails: [String: UIImage]
     let onSingleTap: () -> Void
@@ -394,6 +534,7 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
         pvc.dataSource = context.coordinator
         pvc.delegate = context.coordinator
         context.coordinator.pageViewController = pvc
+        context.coordinator.lastResetToken = resetToken
 
         let dismissPan = UIPanGestureRecognizer(
             target: context.coordinator,
@@ -413,12 +554,21 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
 
     func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
         context.coordinator.parent = self
-        guard let visible = pvc.viewControllers?.first as? ZoomablePhotoPageController else { return }
 
-        // Update the currently visible viewport page in-place when streaming preview finishes!
+        // Reset visible page safely after an in-viewer camera deletion removes an item
+        if context.coordinator.lastResetToken != resetToken {
+            context.coordinator.lastResetToken = resetToken
+            if !items.isEmpty {
+                let safeIdx = max(0, min(items.count - 1, currentIndex))
+                let vc = context.coordinator.makePage(at: safeIdx)
+                pvc.setViewControllers([vc], direction: .forward, animated: false)
+            }
+            return
+        }
+
+        guard let visible = pvc.viewControllers?.first as? ZoomablePhotoPageController else { return }
         if visible.pageIndex >= 0 && visible.pageIndex < items.count {
-            let item = items[visible.pageIndex]
-            let key = item.cacheKey
+            let key = items[visible.pageIndex].assetHash
             let img = previewImages[key] ?? thumbnails[key]
             let isCrisp = previewImages[key] != nil
             visible.updateImage(img, isCrisp: isCrisp)
@@ -428,6 +578,7 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: ViewportPhotoPager
         weak var pageViewController: UIPageViewController?
+        var lastResetToken: Int = 0
 
         init(_ parent: ViewportPhotoPager) {
             self.parent = parent
@@ -441,7 +592,6 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
                 return false
             }
             let vel = pan.velocity(in: pvc.view.window ?? pvc.view)
-            // Begin interactive dismiss only on predominantly downward drags (never fight horizontal paging)
             return vel.y > 0 && abs(vel.y) > abs(vel.x) * 1.15
         }
 
@@ -463,8 +613,7 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
         }
 
         func makePage(at index: Int) -> ZoomablePhotoPageController {
-            let item = parent.items[index]
-            let key = item.cacheKey
+            let key = parent.items[index].assetHash
             let img = parent.previewImages[key] ?? parent.thumbnails[key]
             let isCrisp = parent.previewImages[key] != nil
             return ZoomablePhotoPageController(
@@ -480,7 +629,8 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
             viewControllerBefore viewController: UIViewController
         ) -> UIViewController? {
             guard let cur = viewController as? ZoomablePhotoPageController,
-                  cur.pageIndex > 0 else { return nil }
+                  cur.pageIndex > 0,
+                  cur.pageIndex - 1 < parent.items.count else { return nil }
             return makePage(at: cur.pageIndex - 1)
         }
 
@@ -508,8 +658,7 @@ private struct ViewportPhotoPager: UIViewControllerRepresentable {
     }
 }
 
-/// Lightweight native `UIScrollView` zoom page — zero gesture conflicts with `UIPageViewController`
-/// and immediately deallocated as soon as it scrolls off-screen!
+/// Lightweight native `UIScrollView` zoom page — zero gesture conflicts with `UIPageViewController`.
 private final class ZoomablePhotoPageController: UIViewController, UIScrollViewDelegate {
     let pageIndex: Int
     private var currentImage: UIImage?
@@ -582,15 +731,27 @@ private final class ZoomablePhotoPageController: UIViewController, UIScrollViewD
 
     func updateImage(_ img: UIImage?, isCrisp: Bool) {
         if self.currentImage === img && self.isCrisp == isCrisp { return }
+        let wasCrisp = self.isCrisp
+        let hadImage = (self.currentImage != nil)
         self.currentImage = img
         self.isCrisp = isCrisp
         if isViewLoaded {
-            applyImage()
+            let animateReveal = (img != nil) && ((!wasCrisp && isCrisp) || !hadImage)
+            applyImage(animateReveal: animateReveal)
         }
     }
 
-    private func applyImage() {
-        imageView.image = currentImage
+    private func applyImage(animateReveal: Bool = false) {
+        if animateReveal {
+            UIView.transition(
+                with: imageView,
+                duration: 0.16,
+                options: [.transitionCrossDissolve, .allowUserInteraction],
+                animations: { self.imageView.image = self.currentImage }
+            )
+        } else {
+            imageView.image = currentImage
+        }
         if currentImage == nil {
             spinner.startAnimating()
         } else {
