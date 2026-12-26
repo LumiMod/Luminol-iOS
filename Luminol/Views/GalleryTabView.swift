@@ -219,6 +219,18 @@ struct GalleryTabView: View {
                         }
                     }
                     Divider()
+                    if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl {
+                        Button(role: .destructive) {
+                            isSelecting = false
+                            selectedHashes.removeAll()
+                            bleManager.stopCameraWifiOverBLE()
+                        } label: {
+                            Label(
+                                lang.t("Disconnect & Turn Off Camera Wi-Fi", "断开并关闭相机 Wi-Fi（省电）"),
+                                systemImage: "power"
+                            )
+                        }
+                    }
                     Button(role: .destructive) {
                         isSelecting = false
                         selectedHashes.removeAll()
@@ -323,20 +335,55 @@ struct GalleryTabView: View {
                 .padding(.top, 6)
             } else {
                 Button {
-                    showConnectSheet = true
+                    let isJoinFailed: Bool
+                    if case .failed = bleManager.wifiJoinPhase { isJoinFailed = true } else { isJoinFailed = false }
+                    if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl &&
+                        store.discoveredCameras.isEmpty && !bleManager.wifiJoinPhase.isBusy && !isJoinFailed {
+                        bleManager.enableCameraWifiAndConnect(band: 5, autoConnectGallery: true)
+                    } else {
+                        showConnectSheet = true
+                    }
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: store.discoveredCameras.isEmpty ? "wifi.slash" : "camera.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(store.discoveredCameras.isEmpty ? Color.secondary : Color.green)
-                        if let found = store.discoveredCameras.first {
+                        if bleManager.wifiJoinPhase.isBusy {
+                            ProgressView().scaleEffect(0.7)
+                            Text(bleManager.wifiJoinPhase.label(in: lang))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                        } else if case .failed = bleManager.wifiJoinPhase {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Text(lang.t(
+                                "Auto-join failed · Tap to view Wi-Fi password or retry",
+                                "自动连接失败 · 点击查看热点密码或重试"
+                            ))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        } else if let found = store.discoveredCameras.first {
+                            Image(systemName: "camera.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.green)
                             Text(lang.t(
                                 "\(found.name) nearby · Tap to connect",
                                 "发现 \(found.name) · 点击连接"
                             ))
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
+                        } else if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text(lang.t(
+                                "Bluetooth ready · Tap to turn on 5 GHz Wi-Fi",
+                                "蓝牙已连接 · 点此一键开启相机 5G Wi-Fi"
+                            ))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
                         } else {
+                            Image(systemName: "wifi.slash")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
                             Text(lang.t(
                                 "Camera offline · Viewing local library · Tap to connect",
                                 "相机未连接 · 正在浏览本地相册 · 点击连接"
@@ -667,6 +714,7 @@ private struct ConnectCameraListView: View {
     @ObservedObject var store: GalleryStore
     @ObservedObject var bleManager: BLEGeotagManager
     let lang: AppLanguage
+    @State private var copiedHotspotKey = false
 
     var body: some View {
         List {
@@ -679,14 +727,100 @@ private struct ConnectCameraListView: View {
                         Text(lang.t("Wireless Camera Album", "相机无线相册"))
                             .font(.headline)
                         Text(lang.t(
-                            "Turn on Wireless Album in your camera's Luminol menu, then join the same Wi-Fi or camera hotspot.",
-                            "在相机的 Luminol 菜单中开启「无线相册」，让手机与相机连接同一 Wi-Fi 或相机热点即可浏览和下载照片。"
+                            "Wake camera 5 GHz Wi-Fi over Bluetooth with one tap, or join the camera hotspot / same Wi-Fi manually.",
+                            "可直接通过蓝牙一键开启相机 5G Wi-Fi 并自动连接，或手动在相机中开启无线相册后连接。"
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 4)
+            }
+
+            if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl {
+                Section(lang.t("Bluetooth One-Tap Connect", "蓝牙一键开启并连接")) {
+                    if bleManager.wifiJoinPhase.isBusy {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(bleManager.wifiJoinPhase.label(in: lang))
+                                .font(.subheadline)
+                            Spacer()
+                            if bleManager.wifiJoinPhase != .stopping {
+                                Button(lang.t("Cancel", "取消")) {
+                                    bleManager.cancelWifiJoinFlow()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    } else {
+                        Button {
+                            bleManager.enableCameraWifiAndConnect(band: 5, autoConnectGallery: true)
+                        } label: {
+                            Label(
+                                lang.t("Turn On Camera 5 GHz Wi-Fi & Connect", "开启相机 5G Wi-Fi 并自动连接"),
+                                systemImage: "bolt.horizontal.circle.fill"
+                            )
+                            .font(.body.weight(.semibold))
+                        }
+
+                        Button {
+                            bleManager.enableCameraWifiAndConnect(band: 2, autoConnectGallery: true)
+                        } label: {
+                            Label(
+                                lang.t("Use 2.4 GHz Wi-Fi Hotspot", "改用 2.4 GHz 热点连接"),
+                                systemImage: "wifi"
+                            )
+                        }
+
+                        if let st = bleManager.cameraWifiStatus,
+                           (st.state == .apReady || st.state == .staReady || st.state == .starting) {
+                            Button(role: .destructive) {
+                                bleManager.stopCameraWifiOverBLE()
+                            } label: {
+                                Label(
+                                    lang.t("Turn Off Camera Wi-Fi", "关闭相机 Wi-Fi（省电）"),
+                                    systemImage: "wifi.slash"
+                                )
+                            }
+                        }
+                    }
+
+                    if case .failed(let msg) = bleManager.wifiJoinPhase {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(msg, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            if let st = bleManager.cameraWifiStatus,
+                               st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("SSID: \(st.ssid)")
+                                            .font(.system(.caption2, design: .monospaced))
+                                        Text("PSK: \(st.psk)")
+                                            .font(.system(.caption2, design: .monospaced))
+                                    }
+                                    Spacer()
+                                    Button(copiedHotspotKey ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码")) {
+                                        UIPasteboard.general.string = st.psk
+                                        copiedHotspotKey = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedHotspotKey = false }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    Button(lang.t("Settings", "设置")) {
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
             }
 
             Section(lang.t("Nearby Cameras", "附近的相机")) {

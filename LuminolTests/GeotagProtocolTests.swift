@@ -140,6 +140,79 @@ final class GeotagProtocolTests: XCTestCase {
         XCTAssertEqual(GeotagProtocol.camStatusCharUUID.uuidString, "7C4E0004-5A3B-4D9E-9F1A-6C8D2B4E0001")
     }
 
+    func testEncodeWifiCommandMatchesCameraWireFormat() {
+        let pkt = GeotagProtocol.encodeWifiCommand(
+            op: .startAP5G,
+            flags: [.highSpeed],
+            seq: 7
+        )
+        XCTAssertEqual(pkt, Data([0x01, 0x01, 0x01, 0x07]))
+
+        let stopPkt = GeotagProtocol.encodeWifiCommand(
+            op: .stopWifi,
+            flags: [.stopGallery],
+            seq: 9
+        )
+        XCTAssertEqual(stopPkt, Data([0x01, 0x03, 0x02, 0x09]))
+    }
+
+    func testDecodeWifiStatusAPReadyWithCreds() throws {
+        let ssid = Array("Luminol-S5-1A2B".utf8)
+        let psk = Array("ABCDEFGHJK".utf8)
+        var raw = Data([
+            0x01,                   // proto
+            0x02,                   // AP_READY
+            0x0F,                   // loaded | running | highSpeed | apOwned
+            0x05,                   // 5 GHz
+            36,                     // channel 36
+            0x00,                   // err_code = none
+            0x07,                   // last_seq
+            UInt8(ssid.count),      // ssid_len = 15
+            192, 168, 54, 1,        // ipv4_be (192.168.54.1)
+            0xD4, 0x15,             // tcp_port = 5588 (LE)
+            UInt8(psk.count),       // psk_len = 10
+            0x00                    // reserved
+        ])
+        raw.append(contentsOf: ssid)
+        raw.append(contentsOf: psk)
+
+        let st = try XCTUnwrap(GeotagProtocol.decodeWifiStatus(raw))
+        XCTAssertEqual(st.protoVersion, 1)
+        XCTAssertEqual(st.state, .apReady)
+        XCTAssertTrue(st.flags.contains(.galiosLoaded))
+        XCTAssertTrue(st.flags.contains(.galiosRunning))
+        XCTAssertTrue(st.flags.contains(.highSpeed))
+        XCTAssertTrue(st.flags.contains(.apOwned))
+        XCTAssertEqual(st.bandGHz, 5)
+        XCTAssertEqual(st.channel, 36)
+        XCTAssertEqual(st.errCode, .none)
+        XCTAssertEqual(st.lastSeq, 7)
+        XCTAssertEqual(st.ipAddress, "192.168.54.1")
+        XCTAssertEqual(st.tcpPort, 5588)
+        XCTAssertEqual(st.ssid, "Luminol-S5-1A2B")
+        XCTAssertEqual(st.psk, "ABCDEFGHJK")
+        XCTAssertFalse(st.isTruncated)
+    }
+
+    func testDecodeWifiStatusTruncatedMTUAndInvalidProto() throws {
+        // 20-byte truncated notification (23B default BLE MTU) -> flags isTruncated = true without crashing
+        let trunc = Data([
+            0x01, 0x02, 0x03, 0x05, 36, 0x00, 0x04, 15,
+            192, 168, 54, 1, 0xD4, 0x15, 10, 0x00,
+            0x4C, 0x75, 0x6D, 0x69
+        ])
+        let st = try XCTUnwrap(GeotagProtocol.decodeWifiStatus(trunc))
+        XCTAssertTrue(st.isTruncated)
+        XCTAssertEqual(st.ssid, "Lumi")
+        XCTAssertEqual(st.psk, "")
+
+        // Wrong protocol version or too short -> nil
+        var badProto = trunc
+        badProto[0] = 0x02
+        XCTAssertNil(GeotagProtocol.decodeWifiStatus(badProto))
+        XCTAssertNil(GeotagProtocol.decodeWifiStatus(Data([0x01, 0x00, 0x00])))
+    }
+
     private func readU16LE(_ data: Data, _ offset: Int) -> UInt16 {
         UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
     }

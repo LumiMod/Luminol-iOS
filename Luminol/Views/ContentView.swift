@@ -32,9 +32,11 @@ struct ContentView: View {
 
 private struct SyncTabView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
+    @ObservedObject private var galleryStore = GalleryStore.shared
     @State private var showScanner = false
     @State private var copiedBanner = false
     @State private var copyResetWork: DispatchWorkItem?
+    @State private var copiedPSK = false
 
     private var lang: AppLanguage { manager.appLanguage }
 
@@ -54,6 +56,10 @@ private struct SyncTabView: View {
         NavigationStack {
             List {
                 cameraStatusSection
+
+                if manager.phase.isConnected && manager.cameraSupportsWifiControl {
+                    cameraWifiRemoteSection
+                }
 
                 if manager.locationAuth != .authorizedAlways {
                     permissionBannerSection
@@ -159,6 +165,160 @@ private struct SyncTabView: View {
                     )
                 }
             }
+        }
+    }
+
+    private var cameraWifiRemoteSection: some View {
+        let st = manager.cameraWifiStatus
+        let isWifiActive = (st?.state == .apReady || st?.state == .staReady || st?.state == .starting)
+        return Section {
+            HStack(spacing: 10) {
+                Image(systemName: isWifiActive ? "wifi" : "wifi.slash")
+                    .font(.headline)
+                    .foregroundStyle(isWifiActive ? Color.green : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(wifiStatusSummary(st))
+                        .font(.subheadline.weight(.semibold))
+                    if let st, !st.ssid.isEmpty {
+                        Text(st.ipAddress.isEmpty ? st.ssid : "\(st.ssid) · \(st.ipAddress)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if let st, !st.ipAddress.isEmpty {
+                        Text(st.ipAddress)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button {
+                    manager.queryCameraWifiStatus()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(manager.wifiJoinPhase.isBusy)
+            }
+
+            if manager.wifiJoinPhase.isBusy {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(manager.wifiJoinPhase.label(in: lang))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if manager.wifiJoinPhase != .stopping {
+                        Button(lang.t("Cancel", "取消")) {
+                            manager.cancelWifiJoinFlow()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            } else {
+                Button {
+                    manager.enableCameraWifiAndConnect(band: 5, autoConnectGallery: true)
+                } label: {
+                    Label(
+                        galleryStore.connectionState.isConnected
+                            ? lang.t("Camera 5 GHz Wi-Fi Connected", "已连接相机 5G Wi-Fi 相册")
+                            : lang.t("Turn On 5 GHz Wi-Fi & Connect Album", "开启相机 5G Wi-Fi 并连接相册"),
+                        systemImage: galleryStore.connectionState.isConnected ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill"
+                    )
+                }
+                .tint(galleryStore.connectionState.isConnected ? .green : .accentColor)
+                .disabled(galleryStore.connectionState.isConnected)
+
+                Button {
+                    manager.enableCameraWifiAndConnect(band: 2, autoConnectGallery: true)
+                } label: {
+                    Label(
+                        lang.t("Use 2.4 GHz Wi-Fi Hotspot", "改用 2.4 GHz Wi-Fi 热点连接"),
+                        systemImage: "wifi"
+                    )
+                }
+
+                if isWifiActive || galleryStore.connectionState.isConnected {
+                    Button(role: .destructive) {
+                        manager.stopCameraWifiOverBLE()
+                    } label: {
+                        Label(
+                            lang.t("Turn Off Camera Wi-Fi (Save Power)", "关闭相机 Wi-Fi（省电）"),
+                            systemImage: "wifi.slash"
+                        )
+                    }
+                }
+            }
+
+            if case .connected(let ssid) = manager.wifiJoinPhase {
+                Label(
+                    ssid.isEmpty
+                        ? lang.t("Connected to camera Wi-Fi", "已连接相机 Wi-Fi")
+                        : lang.t("Connected to \(ssid)", "已自动连接 \(ssid)"),
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.green)
+            } else if case .failed(let err) = manager.wifiJoinPhase {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    if let st, st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("SSID: \(st.ssid)")
+                                    .font(.system(.caption2, design: .monospaced))
+                                Text("PSK: \(st.psk)")
+                                    .font(.system(.caption2, design: .monospaced))
+                            }
+                            Spacer()
+                            Button(copiedPSK ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码")) {
+                                UIPasteboard.general.string = st.psk
+                                copiedPSK = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedPSK = false }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            Button(lang.t("Settings", "设置")) {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text(lang.t("Camera Wi-Fi Remote", "相机 Wi-Fi 遥控"))
+        } footer: {
+            Text(lang.t(
+                "Wake your DC-S5 5 GHz Wi-Fi over Bluetooth and automatically join it from iPhone without touching the camera.",
+                "无需操作相机菜单，直接通过蓝牙唤醒 DC-S5 的 5G Wi-Fi 并自动连上相机相册。"
+            ))
+        }
+    }
+
+    private func wifiStatusSummary(_ st: GeotagProtocol.CameraWifiStatus?) -> String {
+        guard let st else {
+            return lang.t("Wi-Fi Status: Ready", "相机 Wi-Fi 状态：就绪")
+        }
+        switch st.state {
+        case .off:
+            return lang.t("Camera Wi-Fi: Off", "相机 Wi-Fi：已关闭")
+        case .starting:
+            return lang.t("Camera Wi-Fi: Starting...", "相机 Wi-Fi：正在启动...")
+        case .apReady:
+            let b = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
+            return lang.t("Camera Hotspot Ready (\(b))", "相机 \(b) 热点已就绪")
+        case .staReady:
+            return lang.t("Camera Connected to LAN Wi-Fi", "相机已连接局域网 Wi-Fi")
+        case .error:
+            return lang.t("Camera Wi-Fi: Error", "相机 Wi-Fi：启动异常")
         }
     }
 

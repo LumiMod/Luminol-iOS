@@ -417,36 +417,43 @@ final class GalleryStore: ObservableObject {
     }
 
     func connect(to host: String, port: UInt16 = GalleryProtocol.defaultTCPPort) {
+        Task {
+            _ = await self.connectAndWait(to: host, port: port)
+        }
+    }
+
+    @discardableResult
+    func connectAndWait(to host: String, port: UInt16 = GalleryProtocol.defaultTCPPort) async -> Bool {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         manualHost = trimmed
         connectGeneration &+= 1
         let gen = connectGeneration
         connectionState = .connecting(trimmed)
 
-        Task {
-            do {
-                let info = try await client.connect(host: trimmed, port: port, preferHighSpeed: preferHighSpeed)
-                guard connectGeneration == gen else {
-                    await client.disconnect()
-                    return
-                }
-                cameraSupportsDelete = info.supportsDelete
-                cameraSupportsLiveSync = info.supportsLiveSync
-                lastSeenChangeSeq = nil
-                emptyLiveRecheckRemaining = 0
-                connectionState = .connected(
-                    host: trimmed,
-                    model: info.model.isEmpty ? "LUMIX DC-S5" : info.model,
-                    budp: info.supportsBUDP,
-                    highSpeed: info.isHighSpeed
-                )
-                await reloadCatalog(forceRescan: false, isUserRefresh: false)
-                startLiveSyncLoop()
-            } catch {
-                guard connectGeneration == gen else { return }
-                connectionState = .failed(error.localizedDescription)
+        do {
+            let info = try await client.connect(host: trimmed, port: port, preferHighSpeed: preferHighSpeed)
+            guard connectGeneration == gen else {
+                await client.disconnect()
+                return false
             }
+            cameraSupportsDelete = info.supportsDelete
+            cameraSupportsLiveSync = info.supportsLiveSync
+            lastSeenChangeSeq = nil
+            emptyLiveRecheckRemaining = 0
+            connectionState = .connected(
+                host: trimmed,
+                model: info.model.isEmpty ? "LUMIX DC-S5" : info.model,
+                budp: info.supportsBUDP,
+                highSpeed: info.isHighSpeed
+            )
+            await reloadCatalog(forceRescan: false, isUserRefresh: false)
+            startLiveSyncLoop()
+            return true
+        } catch {
+            guard connectGeneration == gen else { return false }
+            connectionState = .failed(error.localizedDescription)
+            return false
         }
     }
 
