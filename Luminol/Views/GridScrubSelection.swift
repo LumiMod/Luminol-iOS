@@ -194,14 +194,26 @@ struct ScrollViewScrubBridge: UIViewRepresentable {
         private weak var scrollView: UIScrollView?
         private var longPress: UILongPressGestureRecognizer?
         private var displayLink: CADisplayLink?
+        private var lastOrderedHashes: [String] = []
         private var lastGlobalPoint: CGPoint = .zero
         private var state = GridScrubSelectionState()
         private let impactGen = UIImpactFeedbackGenerator(style: .light)
         private let selectGen = UISelectionFeedbackGenerator()
         private var wasScrollEnabled = true
 
+        private final class WeakDisplayLinkProxy {
+            weak var target: Coordinator?
+            init(_ target: Coordinator) { self.target = target }
+            @objc func tick() { target?.autoScrollTick() }
+        }
+
         init(_ parent: ScrollViewScrubBridge) {
             self.parent = parent
+            self.lastOrderedHashes = parent.orderedHashes
+        }
+
+        deinit {
+            stopAutoScroll()
         }
 
         func attach(to sv: UIScrollView) {
@@ -220,9 +232,14 @@ struct ScrollViewScrubBridge: UIViewRepresentable {
 
         func syncEnabled(_ enabled: Bool) {
             longPress?.isEnabled = enabled
-            if !enabled && state.isActive {
+            if !enabled {
+                if state.isActive { endScrub() }
+                parent.frameStore.frames.removeAll(keepingCapacity: false)
+            } else if state.isActive && lastOrderedHashes != parent.orderedHashes {
+                // P2-12: Cancel active scrub if live-sync mutated the grid list mid-drag.
                 endScrub()
             }
+            lastOrderedHashes = parent.orderedHashes
         }
 
         func detach() {
@@ -309,7 +326,8 @@ struct ScrollViewScrubBridge: UIViewRepresentable {
 
         private func startAutoScroll() {
             stopAutoScroll()
-            let link = CADisplayLink(target: self, selector: #selector(autoScrollTick))
+            let proxy = WeakDisplayLinkProxy(self)
+            let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.tick))
             link.add(to: .main, forMode: .common)
             displayLink = link
         }

@@ -8,6 +8,7 @@ import UIKit
 struct PhotoViewerView: View {
     @ObservedObject var store: GalleryStore
     let lang: AppLanguage
+    let allowLiveJump: Bool
 
     @State private var viewerItems: [LibraryAsset]
     @State private var currentIndex: Int
@@ -16,6 +17,7 @@ struct PhotoViewerView: View {
     @State private var showAddToCollection = false
     @State private var pendingDeleteAssets: [LibraryAsset] = []
     @State private var shareURL: URL? = nil
+    @State private var pendingCleanupShareURL: URL? = nil
     @State private var isPreparingShare = false
     @State private var dismissDragOffset: CGSize = .zero
     @State private var isDismissDragging = false
@@ -23,9 +25,10 @@ struct PhotoViewerView: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    init(store: GalleryStore, items: [LibraryAsset], initialHash: String, lang: AppLanguage) {
+    init(store: GalleryStore, items: [LibraryAsset], initialHash: String, lang: AppLanguage, allowLiveJump: Bool = false) {
         self.store = store
         self.lang = lang
+        self.allowLiveJump = allowLiveJump
         self._viewerItems = State(initialValue: items)
         let idx = items.firstIndex(where: { $0.assetHash == initialHash }) ?? 0
         self._currentIndex = State(initialValue: idx)
@@ -90,7 +93,8 @@ struct PhotoViewerView: View {
             if showChrome {
                 VStack(spacing: 0) {
                     topBar
-                    if let newHash = store.latestArrivedAssetHash,
+                    if allowLiveJump,
+                       let newHash = store.latestArrivedAssetHash,
                        newHash != currentAsset?.assetHash,
                        let newest = store.allPhotosDisplayAssets.first(where: { $0.assetHash == newHash }) {
                         Button {
@@ -166,12 +170,24 @@ struct PhotoViewerView: View {
             }
         }
         .sheet(
-            isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } }),
-            onDismiss: {
-                if let url = shareURL {
-                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                    shareURL = nil
+            isPresented: Binding(
+                get: { shareURL != nil },
+                set: { presented in
+                    if !presented {
+                        // P2-8: Preserve URL across SwiftUI dismissal so onDismiss always removes the temp dir.
+                        if let url = shareURL {
+                            pendingCleanupShareURL = url
+                        }
+                        shareURL = nil
+                    }
                 }
+            ),
+            onDismiss: {
+                if let url = pendingCleanupShareURL ?? shareURL {
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                }
+                pendingCleanupShareURL = nil
+                shareURL = nil
             }
         ) {
             if let url = shareURL {

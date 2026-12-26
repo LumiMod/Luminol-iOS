@@ -35,6 +35,8 @@ final class LibraryDatabase: @unchecked Sendable {
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
             nil
         ) == SQLITE_OK else {
+            if let db { sqlite3_close(db) }
+            self.db = nil
             return
         }
 
@@ -103,6 +105,9 @@ final class LibraryDatabase: @unchecked Sendable {
                 PRAGMA user_version = 1;
             """)
         }
+
+        // P1-6: Reset any stale in-flight `.downloading` (2) rows left behind after app kill -> `.queued` (1)
+        exec("UPDATE assets SET vault_copy_state = \(LocalCopyState.queued.rawValue) WHERE vault_copy_state = \(LocalCopyState.downloading.rawValue);")
 
         // Ensure built-in Favorites collection always exists
         let now = Date().timeIntervalSince1970
@@ -224,6 +229,7 @@ final class LibraryDatabase: @unchecked Sendable {
     func clearAllCameraOnlyThumbFlags() -> [String] {
         queue.sync {
             var hashes: [String] = []
+            guard exec("BEGIN IMMEDIATE;") else { return [] }
             let sel = """
                 SELECT a.asset_hash FROM assets a
                 WHERE a.has_persistent_thumb = 1
@@ -238,6 +244,7 @@ final class LibraryDatabase: @unchecked Sendable {
                     hashes.append(colText(stmt, 0))
                 }
             }
+            var ok = true
             if !hashes.isEmpty {
                 let upd = """
                     UPDATE assets SET has_persistent_thumb = 0
@@ -247,12 +254,13 @@ final class LibraryDatabase: @unchecked Sendable {
                       AND is_favorited = 0
                       AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.asset_hash = assets.asset_hash);
                 """
-                withStmt(upd) { stmt in
+                if !withStmt(upd, { stmt in
                     sqlite3_bind_int(stmt, 1, Int32(LocalCopyState.ready.rawValue))
-                    sqlite3_step(stmt)
-                }
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
             }
-            return hashes
+            exec(ok ? "COMMIT;" : "ROLLBACK;")
+            return ok ? hashes : []
         }
     }
 
@@ -282,6 +290,7 @@ final class LibraryDatabase: @unchecked Sendable {
     func pruneOrphanedDeletedAssets() -> [String] {
         queue.sync {
             var hashes: [String] = []
+            guard exec("BEGIN IMMEDIATE;") else { return [] }
             let sel = """
                 SELECT a.asset_hash FROM assets a
                 WHERE a.camera_status = ?
@@ -297,6 +306,7 @@ final class LibraryDatabase: @unchecked Sendable {
                     hashes.append(colText(stmt, 0))
                 }
             }
+            var ok = true
             if !hashes.isEmpty {
                 let del = """
                     DELETE FROM assets
@@ -306,13 +316,14 @@ final class LibraryDatabase: @unchecked Sendable {
                       AND is_favorited = 0
                       AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.asset_hash = assets.asset_hash);
                 """
-                withStmt(del) { stmt in
+                if !withStmt(del, { stmt in
                     sqlite3_bind_int(stmt, 1, Int32(CameraPresenceStatus.deletedOnCamera.rawValue))
                     sqlite3_bind_int(stmt, 2, Int32(LocalCopyState.ready.rawValue))
-                    sqlite3_step(stmt)
-                }
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
             }
-            return hashes
+            exec(ok ? "COMMIT;" : "ROLLBACK;")
+            return ok ? hashes : []
         }
     }
 
@@ -325,6 +336,7 @@ final class LibraryDatabase: @unchecked Sendable {
     ) {
         queue.sync {
             let now = Date().timeIntervalSince1970
+            // P0-1: Clear stale `.queued` (1) / `.downloading` (2) state once downloaded to Apple Photos!
             let sql = """
                 UPDATE assets
                 SET downloaded_to_photos = 1,
@@ -332,7 +344,11 @@ final class LibraryDatabase: @unchecked Sendable {
                     downloaded_at = ?,
                     vault_rel_path = COALESCE(?, vault_rel_path),
                     vault_kind = CASE WHEN ? > 0 THEN ? ELSE vault_kind END,
-                    vault_copy_state = CASE WHEN ? IS NOT NULL THEN ? ELSE vault_copy_state END,
+                    vault_copy_state = CASE
+                        WHEN ? IS NOT NULL THEN ?
+                        WHEN vault_copy_state IN (1, 2) THEN 0
+                        ELSE vault_copy_state
+                    END,
                     content_sha256 = COALESCE(?, content_sha256)
                 WHERE asset_hash = ?;
             """
@@ -403,9 +419,18 @@ final class LibraryDatabase: @unchecked Sendable {
 
     func loadCollections() -> [PhotoCollection] {
         queue.sync {
+            // P2-14: Resolve fallback cover hash in SQL once per reload (never inside SwiftUI body!)
             let sql = """
-                SELECT c.id, c.kind, c.title, c.cover_asset_hash, c.sort_mode,
-                       c.created_at, c.updated_at,
+                SELECT c.id, c.kind, c.title,
+                       COALESCE(
+                           CASE WHEN EXISTS (SELECT 1 FROM assets a0 WHERE a0.asset_hash = c.cover_asset_hash)
+                                THEN c.cover_asset_hash ELSE NULL END,
+                           (SELECT ci.asset_hash FROM collection_items ci
+                            WHERE ci.collection_id = c.id
+                            ORDER BY ci.added_at DESC, ci.asset_hash DESC
+                            LIMIT 1)
+                       ) AS effective_cover,
+                       c.sort_mode, c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id) AS cnt
                 FROM collections c
                 ORDER BY CASE WHEN c.kind = 1 THEN 0 ELSE 1 END, c.updated_at DESC;
@@ -524,10 +549,23 @@ final class LibraryDatabase: @unchecked Sendable {
     func deleteCollection(id: String) {
         guard id != PhotoCollection.favoritesID else { return }
         queue.sync {
-            withStmt("DELETE FROM collections WHERE id = ?;") { stmt in
+            guard exec("BEGIN IMMEDIATE;") else { return }
+            var ok = true
+            if !withStmt("DELETE FROM collections WHERE id = ?;", { stmt in
                 bindText(stmt, 1, id)
-                sqlite3_step(stmt)
-            }
+                if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+            }) { ok = false }
+            // P0-1: Clear orphaned `.queued` state for assets no longer in Favorites or any Collection!
+            if !withStmt("""
+                UPDATE assets SET vault_copy_state = 0
+                WHERE vault_copy_state = ?
+                  AND is_favorited = 0
+                  AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.asset_hash = assets.asset_hash);
+            """, { stmt in
+                sqlite3_bind_int(stmt, 1, Int32(LocalCopyState.queued.rawValue))
+                if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+            }) { ok = false }
+            exec(ok ? "COMMIT;" : "ROLLBACK;")
         }
     }
 
@@ -567,6 +605,7 @@ final class LibraryDatabase: @unchecked Sendable {
     @discardableResult
     func toggleFavorite(assetHash: String) -> Bool {
         queue.sync {
+            guard exec("BEGIN IMMEDIATE;") else { return false }
             var currentlyFav = false
             withStmt("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_hash = ? LIMIT 1;") { stmt in
                 bindText(stmt, 1, PhotoCollection.favoritesID)
@@ -574,44 +613,47 @@ final class LibraryDatabase: @unchecked Sendable {
                 currentlyFav = (sqlite3_step(stmt) == SQLITE_ROW)
             }
             let now = Date().timeIntervalSince1970
+            var ok = true
             if currentlyFav {
-                withStmt("DELETE FROM collection_items WHERE collection_id = ? AND asset_hash = ?;") { stmt in
+                if !withStmt("DELETE FROM collection_items WHERE collection_id = ? AND asset_hash = ?;", { stmt in
                     bindText(stmt, 1, PhotoCollection.favoritesID)
                     bindText(stmt, 2, assetHash)
-                    sqlite3_step(stmt)
-                }
-                withStmt("UPDATE assets SET is_favorited = 0 WHERE asset_hash = ?;") { stmt in
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
+                if !withStmt("UPDATE assets SET is_favorited = 0 WHERE asset_hash = ?;", { stmt in
                     bindText(stmt, 1, assetHash)
-                    sqlite3_step(stmt)
-                }
-                withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;") { stmt in
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
+                if !withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;", { stmt in
                     sqlite3_bind_double(stmt, 1, now)
                     bindText(stmt, 2, PhotoCollection.favoritesID)
-                    sqlite3_step(stmt)
-                }
-                return false
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
+                exec(ok ? "COMMIT;" : "ROLLBACK;")
+                return ok ? false : currentlyFav
             } else {
                 let nextRank = maxManualRankLocked(collectionID: PhotoCollection.favoritesID) + 1000.0
-                withStmt("""
+                if !withStmt("""
                     INSERT OR IGNORE INTO collection_items (collection_id, asset_hash, added_at, manual_rank)
                     VALUES (?, ?, ?, ?);
-                """) { stmt in
+                """, { stmt in
                     bindText(stmt, 1, PhotoCollection.favoritesID)
                     bindText(stmt, 2, assetHash)
                     sqlite3_bind_double(stmt, 3, now)
                     sqlite3_bind_double(stmt, 4, nextRank)
-                    sqlite3_step(stmt)
-                }
-                withStmt("UPDATE assets SET is_favorited = 1 WHERE asset_hash = ?;") { stmt in
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
+                if !withStmt("UPDATE assets SET is_favorited = 1 WHERE asset_hash = ?;", { stmt in
                     bindText(stmt, 1, assetHash)
-                    sqlite3_step(stmt)
-                }
-                withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;") { stmt in
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
+                if !withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;", { stmt in
                     sqlite3_bind_double(stmt, 1, now)
                     bindText(stmt, 2, PhotoCollection.favoritesID)
-                    sqlite3_step(stmt)
-                }
-                return true
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
+                exec(ok ? "COMMIT;" : "ROLLBACK;")
+                return ok ? true : currentlyFav
             }
         }
     }
@@ -620,33 +662,34 @@ final class LibraryDatabase: @unchecked Sendable {
         guard !hashes.isEmpty else { return }
         queue.sync {
             let now = Date().timeIntervalSince1970
-            exec("BEGIN TRANSACTION;")
+            guard exec("BEGIN IMMEDIATE;") else { return }
+            var ok = true
             var rank = maxManualRankLocked(collectionID: collectionID) + 1000.0
             for h in hashes {
-                withStmt("""
+                if !withStmt("""
                     INSERT OR IGNORE INTO collection_items (collection_id, asset_hash, added_at, manual_rank)
                     VALUES (?, ?, ?, ?);
-                """) { stmt in
+                """, { stmt in
                     bindText(stmt, 1, collectionID)
                     bindText(stmt, 2, h)
                     sqlite3_bind_double(stmt, 3, now)
                     sqlite3_bind_double(stmt, 4, rank)
-                    sqlite3_step(stmt)
-                }
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
                 rank += 1000.0
                 if collectionID == PhotoCollection.favoritesID {
-                    withStmt("UPDATE assets SET is_favorited = 1 WHERE asset_hash = ?;") { stmt in
+                    if !withStmt("UPDATE assets SET is_favorited = 1 WHERE asset_hash = ?;", { stmt in
                         bindText(stmt, 1, h)
-                        sqlite3_step(stmt)
-                    }
+                        if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                    }) { ok = false }
                 }
             }
-            withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;") { stmt in
+            if !withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;", { stmt in
                 sqlite3_bind_double(stmt, 1, now)
                 bindText(stmt, 2, collectionID)
-                sqlite3_step(stmt)
-            }
-            exec("COMMIT;")
+                if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+            }) { ok = false }
+            exec(ok ? "COMMIT;" : "ROLLBACK;")
         }
     }
 
@@ -654,26 +697,27 @@ final class LibraryDatabase: @unchecked Sendable {
         guard !hashes.isEmpty else { return }
         queue.sync {
             let now = Date().timeIntervalSince1970
-            exec("BEGIN TRANSACTION;")
+            guard exec("BEGIN IMMEDIATE;") else { return }
+            var ok = true
             for h in hashes {
-                withStmt("DELETE FROM collection_items WHERE collection_id = ? AND asset_hash = ?;") { stmt in
+                if !withStmt("DELETE FROM collection_items WHERE collection_id = ? AND asset_hash = ?;", { stmt in
                     bindText(stmt, 1, collectionID)
                     bindText(stmt, 2, h)
-                    sqlite3_step(stmt)
-                }
+                    if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                }) { ok = false }
                 if collectionID == PhotoCollection.favoritesID {
-                    withStmt("UPDATE assets SET is_favorited = 0 WHERE asset_hash = ?;") { stmt in
+                    if !withStmt("UPDATE assets SET is_favorited = 0 WHERE asset_hash = ?;", { stmt in
                         bindText(stmt, 1, h)
-                        sqlite3_step(stmt)
-                    }
+                        if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                    }) { ok = false }
                 }
             }
-            withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;") { stmt in
+            if !withStmt("UPDATE collections SET updated_at = ? WHERE id = ?;", { stmt in
                 sqlite3_bind_double(stmt, 1, now)
                 bindText(stmt, 2, collectionID)
-                sqlite3_step(stmt)
-            }
-            exec("COMMIT;")
+                if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+            }) { ok = false }
+            exec(ok ? "COMMIT;" : "ROLLBACK;")
         }
     }
 
@@ -689,23 +733,50 @@ final class LibraryDatabase: @unchecked Sendable {
             var existingHashes: Set<String> = []
             var prevSlotPresent: [Int: Set<String>] = [:]
             var secondaryIndex: [String: String] = [:] // secKey -> asset_hash
+            var migratedHashIndex: [String: String] = [:] // computedHash -> canonical asset_hash
 
-            withStmt("SELECT asset_hash, dir_name, stem, capture_wall_clock, jpg_size, camera_status, last_slot_index FROM assets;") { stmt in
+            // P1-3 / P2-10: Index migrated canonical hashes & restrict secondaryIndex to present/offline rows, rejecting ambiguity.
+            var ambiguousSecKeys: Set<String> = []
+            var ambiguousMigrated: Set<String> = []
+            withStmt("SELECT asset_hash, dir_name, stem, media_type, capture_wall_clock, jpg_size, raw_size, camera_status, last_slot_index FROM assets;") { stmt in
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let h = colText(stmt, 0)
                     let dir = colText(stmt, 1)
                     let stem = colText(stmt, 2)
-                    let wc = colText(stmt, 3)
-                    let jsz = UInt64(max(0, sqlite3_column_int64(stmt, 4)))
-                    let st = Int(sqlite3_column_int(stmt, 5))
-                    let slot = Int(sqlite3_column_int(stmt, 6))
+                    let mType = CameraMediaType(rawValue: UInt8(sqlite3_column_int(stmt, 3))) ?? .jpeg
+                    let wc = colText(stmt, 4)
+                    let jsz = UInt64(max(0, sqlite3_column_int64(stmt, 5)))
+                    let rsz = UInt64(max(0, sqlite3_column_int64(stmt, 6)))
+                    let st = Int(sqlite3_column_int(stmt, 7))
+                    let slot = Int(sqlite3_column_int(stmt, 8))
                     existingHashes.insert(h)
+                    let computed = PhotoAssetHash.compute(
+                        dirName: dir,
+                        stem: stem,
+                        mediaType: mType,
+                        jpgSize: jsz,
+                        rawSize: rsz,
+                        captureWallClock: wc
+                    )
+                    if computed != h {
+                        if migratedHashIndex[computed] != nil {
+                            ambiguousMigrated.insert(computed)
+                            migratedHashIndex.removeValue(forKey: computed)
+                        } else if !ambiguousMigrated.contains(computed) {
+                            migratedHashIndex[computed] = h
+                        }
+                    }
                     if st == CameraPresenceStatus.presentOnCamera.rawValue {
                         prevSlotPresent[slot, default: []].insert(h)
                     }
-                    if jsz > 0 {
+                    if (st == CameraPresenceStatus.presentOnCamera.rawValue || st == CameraPresenceStatus.offline.rawValue), jsz > 0 {
                         let sk = PhotoAssetHash.secondaryMatchKey(dirName: dir, stem: stem, captureWallClock: wc, jpgSize: jsz)
-                        secondaryIndex[sk] = h
+                        if secondaryIndex[sk] != nil {
+                            ambiguousSecKeys.insert(sk)
+                            secondaryIndex.removeValue(forKey: sk)
+                        } else if !ambiguousSecKeys.contains(sk) {
+                            secondaryIndex[sk] = h
+                        }
                     }
                 }
             }
@@ -723,13 +794,20 @@ final class LibraryDatabase: @unchecked Sendable {
 
             var addedHashes: [String] = []
             var deletedHashes: [String] = []
+            var hashAliases: [String: String] = [:]
             var differentCardDetected = false
 
-            exec("BEGIN TRANSACTION;")
+            guard exec("BEGIN IMMEDIATE;") else {
+                return ReconciliationResult(
+                    addedHashes: [], deletedHashes: [],
+                    differentCardDetected: false, pendingAutoCopyHashes: [], hashAliases: [:]
+                )
+            }
+            var ok = true
 
             for (h, it) in seenLiveByHash {
                 if existingHashes.contains(h) {
-                    withStmt("""
+                    if !withStmt("""
                         UPDATE assets
                         SET camera_status = ?,
                             last_slot_index = ?,
@@ -739,7 +817,7 @@ final class LibraryDatabase: @unchecked Sendable {
                             is_protected = ?,
                             has_gps = CASE WHEN ? = 1 THEN 1 ELSE has_gps END
                         WHERE asset_hash = ?;
-                    """) { stmt in
+                    """, { stmt in
                         sqlite3_bind_int(stmt, 1, Int32(CameraPresenceStatus.presentOnCamera.rawValue))
                         sqlite3_bind_int(stmt, 2, Int32(it.slotIndex))
                         bindText(stmt, 3, cameraID)
@@ -747,19 +825,19 @@ final class LibraryDatabase: @unchecked Sendable {
                         sqlite3_bind_int(stmt, 5, it.isProtected ? 1 : 0)
                         sqlite3_bind_int(stmt, 6, it.knownHasGPS ? 1 : 0)
                         bindText(stmt, 7, h)
-                        sqlite3_step(stmt)
-                    }
+                        if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                    }) { ok = false }
                 } else {
-                    // Secondary match guard: e.g. user deleted only `.RW2` of a RAW+JPG pair on camera
+                    // Secondary / migrated-hash match guard: e.g. user deleted only `.RW2` of a RAW+JPG pair on camera
                     let sk = PhotoAssetHash.secondaryMatchKey(
                         dirName: it.dirName,
                         stem: it.stem,
                         captureWallClock: it.captureWallClock,
                         jpgSize: UInt64(it.jpgSize)
                     )
-                    if it.jpgSize > 0, let prevHash = secondaryIndex[sk], prevHash != h {
-                        // Keep existing logical asset's collections/downloads intact; update its media/size
-                        withStmt("""
+                    if let prevHash = migratedHashIndex[h] ?? (it.jpgSize > 0 ? secondaryIndex[sk] : nil), prevHash != h {
+                        // Keep existing logical asset's collections/downloads intact; alias cameraHash -> prevHash!
+                        if !withStmt("""
                             UPDATE assets
                             SET media_type = ?,
                                 jpg_size = ?,
@@ -771,7 +849,7 @@ final class LibraryDatabase: @unchecked Sendable {
                                 deleted_detected_at = NULL,
                                 is_protected = ?
                             WHERE asset_hash = ?;
-                        """) { stmt in
+                        """, { stmt in
                             sqlite3_bind_int(stmt, 1, Int32(it.mediaType.rawValue))
                             sqlite3_bind_int64(stmt, 2, Int64(it.jpgSize))
                             sqlite3_bind_int64(stmt, 3, Int64(it.rawSize))
@@ -781,18 +859,19 @@ final class LibraryDatabase: @unchecked Sendable {
                             sqlite3_bind_double(stmt, 7, now)
                             sqlite3_bind_int(stmt, 8, it.isProtected ? 1 : 0)
                             bindText(stmt, 9, prevHash)
-                            sqlite3_step(stmt)
-                        }
+                            if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                        }) { ok = false }
+                        hashAliases[h] = prevHash
                         // Ensure missing-set calculation treats this migrated asset as still present
                         liveHashesBySlot[it.slotIndex, default: []].insert(prevHash)
                     } else {
-                        withStmt("""
+                        if !withStmt("""
                             INSERT OR IGNORE INTO assets (
                                 asset_hash, dir_name, stem, media_type, is_hsp,
                                 jpg_size, raw_size, capture_wall_clock, has_gps, is_protected,
                                 camera_status, last_slot_index, last_camera_id, last_seen_at
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                        """) { stmt in
+                        """, { stmt in
                             bindText(stmt, 1, h)
                             bindText(stmt, 2, it.dirName)
                             bindText(stmt, 3, it.stem)
@@ -807,8 +886,8 @@ final class LibraryDatabase: @unchecked Sendable {
                             sqlite3_bind_int(stmt, 12, Int32(it.slotIndex))
                             bindText(stmt, 13, cameraID)
                             sqlite3_bind_double(stmt, 14, now)
-                            sqlite3_step(stmt)
-                        }
+                            if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                        }) { ok = false }
                         addedHashes.append(h)
                     }
                 }
@@ -828,20 +907,20 @@ final class LibraryDatabase: @unchecked Sendable {
                 if isDifferentCard {
                     differentCardDetected = true
                     for h in missing {
-                        withStmt("UPDATE assets SET camera_status = ? WHERE asset_hash = ?;") { stmt in
+                        if !withStmt("UPDATE assets SET camera_status = ? WHERE asset_hash = ?;", { stmt in
                             sqlite3_bind_int(stmt, 1, Int32(CameraPresenceStatus.offlineOtherCard.rawValue))
                             bindText(stmt, 2, h)
-                            sqlite3_step(stmt)
-                        }
+                            if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                        }) { ok = false }
                     }
                 } else {
                     for h in missing {
-                        withStmt("UPDATE assets SET camera_status = ?, deleted_detected_at = ? WHERE asset_hash = ?;") { stmt in
+                        if !withStmt("UPDATE assets SET camera_status = ?, deleted_detected_at = ? WHERE asset_hash = ?;", { stmt in
                             sqlite3_bind_int(stmt, 1, Int32(CameraPresenceStatus.deletedOnCamera.rawValue))
                             sqlite3_bind_double(stmt, 2, now)
                             bindText(stmt, 3, h)
-                            sqlite3_step(stmt)
-                        }
+                            if sqlite3_step(stmt) != SQLITE_DONE { ok = false }
+                        }) { ok = false }
                         deletedHashes.append(h)
                     }
                 }
@@ -849,20 +928,21 @@ final class LibraryDatabase: @unchecked Sendable {
 
             // Find queued auto-copy items that are currently present on the connected camera
             var pendingAutoCopy: [String] = []
-            withStmt("SELECT asset_hash FROM assets WHERE vault_copy_state = ? AND camera_status = ?;") { stmt in
+            if !withStmt("SELECT asset_hash FROM assets WHERE vault_copy_state = ? AND camera_status = ?;", { stmt in
                 sqlite3_bind_int(stmt, 1, Int32(LocalCopyState.queued.rawValue))
                 sqlite3_bind_int(stmt, 2, Int32(CameraPresenceStatus.presentOnCamera.rawValue))
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     pendingAutoCopy.append(colText(stmt, 0))
                 }
-            }
+            }) { ok = false }
 
-            exec("COMMIT;")
+            exec(ok ? "COMMIT;" : "ROLLBACK;")
             return ReconciliationResult(
-                addedHashes: addedHashes,
-                deletedHashes: deletedHashes,
-                differentCardDetected: differentCardDetected,
-                pendingAutoCopyHashes: pendingAutoCopy
+                addedHashes: ok ? addedHashes : [],
+                deletedHashes: ok ? deletedHashes : [],
+                differentCardDetected: ok ? differentCardDetected : false,
+                pendingAutoCopyHashes: ok ? pendingAutoCopy : [],
+                hashAliases: ok ? hashAliases : [:]
             )
         }
     }
@@ -983,9 +1063,10 @@ final class LibraryDatabase: @unchecked Sendable {
         )
     }
 
-    private func exec(_ sql: String) {
-        guard let db else { return }
-        sqlite3_exec(db, sql, nil, nil, nil)
+    @discardableResult
+    private func exec(_ sql: String) -> Bool {
+        guard let db else { return false }
+        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
     }
 
     private func queryInt(_ sql: String) -> Int {
@@ -998,13 +1079,16 @@ final class LibraryDatabase: @unchecked Sendable {
         return val
     }
 
-    private func withStmt(_ sql: String, _ body: (OpaquePointer?) -> Void) {
-        guard let db else { return }
+    @discardableResult
+    private func withStmt(_ sql: String, _ body: (OpaquePointer?) -> Void) -> Bool {
+        guard let db else { return false }
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(stmt) }
-            body(stmt)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            return false
         }
+        defer { sqlite3_finalize(stmt) }
+        body(stmt)
+        return true
     }
 
     private func bindText(_ stmt: OpaquePointer?, _ idx: Int32, _ text: String) {

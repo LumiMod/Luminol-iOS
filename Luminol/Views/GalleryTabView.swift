@@ -14,7 +14,7 @@ struct GalleryTabView: View {
     @State private var isSelecting = false
     @State private var selectedHashes: Set<String> = []
     @State private var showConnectSheet = false
-    @State private var showAddToCollectionSheet = false
+    @State private var collectionSheetAssets: [LibraryAsset]? = nil
     @State private var pendingDeleteAssets: [LibraryAsset] = []
     @State private var scrubFrameStore = GridScrubFrameStore()
 
@@ -103,7 +103,8 @@ struct GalleryTabView: View {
                     store: store,
                     items: ctx.items,
                     initialHash: ctx.initialHash,
-                    lang: lang
+                    lang: lang,
+                    allowLiveJump: store.viewMode == .allPhotos
                 )
             }
             .sheet(isPresented: $showConnectSheet) {
@@ -121,8 +122,15 @@ struct GalleryTabView: View {
                     if state.isConnected { showConnectSheet = false }
                 }
             }
-            .sheet(isPresented: $showAddToCollectionSheet) {
-                AddToCollectionSheet(store: store, assets: selectedAssets, lang: lang)
+            .sheet(
+                isPresented: Binding(
+                    get: { collectionSheetAssets != nil },
+                    set: { if !$0 { collectionSheetAssets = nil } }
+                )
+            ) {
+                if let targetAssets = collectionSheetAssets {
+                    AddToCollectionSheet(store: store, assets: targetAssets, lang: lang)
+                }
             }
             .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
                 Task {
@@ -134,6 +142,20 @@ struct GalleryTabView: View {
             .onChange(of: store.viewMode) { _ in
                 isSelecting = false
                 selectedHashes.removeAll()
+                scrubFrameStore.frames.removeAll(keepingCapacity: false)
+            }
+            .onChange(of: store.slotFilter) { _ in
+                let visible = Set(activeGridAssets.map(\.assetHash))
+                selectedHashes.formIntersection(visible)
+            }
+            .onChange(of: store.downloadedFilter) { _ in
+                let visible = Set(activeGridAssets.map(\.assetHash))
+                selectedHashes.formIntersection(visible)
+            }
+            .onChange(of: isSelecting) { selecting in
+                if !selecting {
+                    scrubFrameStore.frames.removeAll(keepingCapacity: false)
+                }
             }
             .onAppear {
                 store.startAutoDiscoveryLoop()
@@ -467,8 +489,8 @@ struct GalleryTabView: View {
         }
 
         Button {
-            selectedHashes = [asset.assetHash]
-            showAddToCollectionSheet = true
+            // P2-12: Pass explicit asset array instead of mutating selectedHashes.
+            collectionSheetAssets = [asset]
         } label: {
             Label(lang.t("Add to Collection...", "添加到收藏集..."), systemImage: "folder.badge.plus")
         }
@@ -529,7 +551,7 @@ struct GalleryTabView: View {
     private var selectionActionBar: some View {
         VStack(spacing: 8) {
             HStack {
-                Text(lang.t("\(selectedHashes.count) selected", "已选 \(selectedHashes.count) 张"))
+                Text(lang.t("\(selectedAssets.count) selected", "已选 \(selectedAssets.count) 张"))
                     .font(.caption.weight(.semibold))
                 Spacer()
                 if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
@@ -575,7 +597,7 @@ struct GalleryTabView: View {
                         Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart.fill")
                     }
                     Button {
-                        showAddToCollectionSheet = true
+                        collectionSheetAssets = selectedAssets
                     } label: {
                         Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
                     }

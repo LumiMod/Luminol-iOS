@@ -127,6 +127,7 @@ struct LibraryGridCell: View {
 /// Reusable two-step confirmation dialog + final irreversible alert for deleting photos on the camera SD card.
 struct CameraDeleteConfirmationModifier: ViewModifier {
     @Binding var pendingDeleteAssets: [LibraryAsset]
+    @State private var stepTwoAssets: [LibraryAsset] = []
     @State private var showStepTwoAlert = false
     let lang: AppLanguage
     let onConfirmedDelete: ([LibraryAsset]) -> Void
@@ -146,18 +147,18 @@ struct CameraDeleteConfirmationModifier: ViewModifier {
         pendingDeleteAssets.filter { !$0.isProtected }
     }
 
-    private var summaryLine: String {
-        guard let first = deletableAssets.first else { return "" }
-        if deletableAssets.count == 1 {
+    private func summaryLine(for assets: [LibraryAsset]) -> String {
+        guard let first = assets.first else { return "" }
+        if assets.count == 1 {
             let pairNote = first.mediaType == .rawJpeg
                 ? lang.t(" (both JPG & RAW)", "（包含 JPG 与 RAW）")
                 : ""
             return "\(first.slotLabel) · \(first.primaryFileName)\(pairNote)"
         }
-        let totalBytes = deletableAssets.reduce(Int64(0)) { $0 + Int64($1.jpgSize) + Int64($1.rawSize) }
+        let totalBytes = assets.reduce(Int64(0)) { $0 + Int64($1.jpgSize) + Int64($1.rawSize) }
         return lang.t(
-            "\(deletableAssets.count) photos (\(formatByteCount64(totalBytes))) starting with \(first.primaryFileName)",
-            "共 \(deletableAssets.count) 张照片（\(formatByteCount64(totalBytes))），含 \(first.primaryFileName) 等"
+            "\(assets.count) photos (\(formatByteCount64(totalBytes))) starting with \(first.primaryFileName)",
+            "共 \(assets.count) 张照片（\(formatByteCount64(totalBytes))），含 \(first.primaryFileName) 等"
         )
     }
 
@@ -173,8 +174,14 @@ struct CameraDeleteConfirmationModifier: ViewModifier {
                         lang.t("Continue to Delete from Camera...", "继续删除相机原片..."),
                         role: .destructive
                     ) {
+                        // P1-2: Snapshot chosen assets BEFORE SwiftUI dismisses Step 1 and clears pendingDeleteAssets.
+                        let chosen = deletableAssets
+                        stepTwoAssets = chosen
+                        pendingDeleteAssets = []
                         DispatchQueue.main.async {
-                            showStepTwoAlert = true
+                            if !stepTwoAssets.isEmpty {
+                                showStepTwoAlert = true
+                            }
                         }
                     }
                 }
@@ -192,8 +199,8 @@ struct CameraDeleteConfirmationModifier: ViewModifier {
                         ? lang.t("\n\(protectedCount) locked photo(s) will be skipped.", "\n将自动跳过 \(protectedCount) 张已加锁照片。")
                         : ""
                     Text(lang.t(
-                        "\(summaryLine)\(protNote)\n\nDownloaded copies and Collections on your iPhone will NOT be deleted.",
-                        "\(summaryLine)\(protNote)\n\n手机上已下载的照片和收藏集副本不会被删除。"
+                        "\(summaryLine(for: deletableAssets))\(protNote)\n\nDownloaded copies and Collections on your iPhone will NOT be deleted.",
+                        "\(summaryLine(for: deletableAssets))\(protNote)\n\n手机上已下载的照片和收藏集副本不会被删除。"
                     ))
                 }
             }
@@ -202,10 +209,12 @@ struct CameraDeleteConfirmationModifier: ViewModifier {
                 isPresented: $showStepTwoAlert
             ) {
                 Button(lang.t("Cancel", "取消"), role: .cancel) {
+                    stepTwoAssets = []
                     pendingDeleteAssets = []
                 }
                 Button(lang.t("Permanently Delete", "永久删除"), role: .destructive) {
-                    let toDelete = deletableAssets
+                    let toDelete = stepTwoAssets
+                    stepTwoAssets = []
                     pendingDeleteAssets = []
                     if !toDelete.isEmpty {
                         onConfirmedDelete(toDelete)
@@ -213,8 +222,8 @@ struct CameraDeleteConfirmationModifier: ViewModifier {
                 }
             } message: {
                 Text(lang.t(
-                    "This will permanently erase \(summaryLine) from your camera's memory card. This cannot be undone.",
-                    "这将从相机存储卡中永久擦除：\(summaryLine)。此操作无法撤销。"
+                    "This will permanently erase \(summaryLine(for: stepTwoAssets)) from your camera's memory card. This cannot be undone.",
+                    "这将从相机存储卡中永久擦除：\(summaryLine(for: stepTwoAssets))。此操作无法撤销。"
                 ))
             }
     }
@@ -433,7 +442,8 @@ struct CollectionsView: View {
     }
 
     private func favoritesHeroCard(_ col: PhotoCollection) -> some View {
-        let coverHash = store.coverAssetHash(for: col)
+        // P2-14: Use coverAssetHash pre-resolved in SQL by LibraryDatabase.loadCollections().
+        let coverHash = col.coverAssetHash
         let coverImg = coverHash.flatMap { store.thumbnails[$0] }
 
         return HStack(spacing: 14) {
@@ -487,7 +497,8 @@ struct CollectionsView: View {
     }
 
     private func collectionCard(_ col: PhotoCollection) -> some View {
-        let coverHash = store.coverAssetHash(for: col)
+        // P2-14: Use coverAssetHash pre-resolved in SQL by LibraryDatabase.loadCollections().
+        let coverHash = col.coverAssetHash
         let coverImg = coverHash.flatMap { store.thumbnails[$0] }
 
         return VStack(alignment: .leading, spacing: 6) {

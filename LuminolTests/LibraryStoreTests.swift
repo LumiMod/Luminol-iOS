@@ -165,11 +165,115 @@ final class LibraryStoreTests: XCTestCase {
         )
         let rec = db.reconcileCatalog(liveItems: [jpgOnly], scannedSlots: [0], cameraID: "S5")
         XCTAssertTrue(rec.deletedHashes.isEmpty)
+        XCTAssertEqual(rec.hashAliases[jpgOnly.assetHash], pair.assetHash)
         let migrated = db.asset(for: pair.assetHash)
         XCTAssertEqual(migrated?.mediaType, .jpeg)
         XCTAssertEqual(migrated?.rawSize, 0)
         XCTAssertEqual(migrated?.isFavorited, true)
         XCTAssertEqual(migrated?.cameraStatus, .presentOnCamera)
+
+        // Disconnect -> reconnect must keep aliasing jpgOnly -> pair.assetHash without duplicating row
+        db.markAllCameraStatusesOffline()
+        let rec2 = db.reconcileCatalog(liveItems: [jpgOnly], scannedSlots: [0], cameraID: "S5")
+        XCTAssertTrue(rec2.addedHashes.isEmpty)
+        XCTAssertEqual(rec2.hashAliases[jpgOnly.assetHash], pair.assetHash)
+        XCTAssertEqual(db.loadAllAssets().count, 1)
+    }
+
+    func testReconciliationSecondaryIndexIgnoresDeletedAndAmbiguousRows() {
+        let old = makeItem(
+            objID: 1, stem: "P1000600", mediaType: .rawJpeg,
+            jpgSize: 7_000_000, rawSize: 30_000_000, wallClock: "20261227_120000"
+        )
+        _ = db.reconcileCatalog(liveItems: [old], scannedSlots: [0], cameraID: "S5")
+        _ = db.toggleFavorite(assetHash: old.assetHash)
+        db.markDeletedOnCamera(assetHash: old.assetHash, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
+
+        // New photo with matching (dir, stem, wallClock, jpgSize) after previous row was deletedOnCamera
+        // MUST NOT hijack old deleted row's favorite/collections.
+        let replacement = makeItem(
+            objID: 2, stem: "P1000600", mediaType: .jpeg,
+            jpgSize: 7_000_000, rawSize: 0, wallClock: "20261227_120000"
+        )
+        let rec = db.reconcileCatalog(liveItems: [replacement], scannedSlots: [0], cameraID: "S5")
+        XCTAssertNil(rec.hashAliases[replacement.assetHash])
+        XCTAssertEqual(rec.addedHashes, [replacement.assetHash])
+        XCTAssertEqual(db.asset(for: replacement.assetHash)?.isFavorited, false)
+        XCTAssertEqual(db.asset(for: old.assetHash)?.isFavorited, true)
+    }
+
+    func testMarkDownloadedAndDeleteCollectionClearOrphanedQueuedState() {
+        let a = makeItem(objID: 1, stem: "P1000701", wallClock: "20261227_130001")
+        let b = makeItem(objID: 2, stem: "P1000702", wallClock: "20261227_130002")
+        let c = makeItem(objID: 3, stem: "P1000703", wallClock: "20261227_130003")
+        _ = db.reconcileCatalog(liveItems: [a, b, c], scannedSlots: [0], cameraID: "S5")
+
+        let col = db.createCollection(title: "Temp")
+        db.addAssets([a.assetHash, b.assetHash], toCollection: col.id)
+        db.updateVaultCopyState(assetHash: a.assetHash, state: .queued)
+        db.updateVaultCopyState(assetHash: b.assetHash, state: .queued)
+        db.updateVaultCopyState(assetHash: c.assetHash, state: .downloading)
+
+        // P0-1: Downloading to Apple Photos clears `.queued`
+        db.markDownloadedToPhotos(assetHash: a.assetHash, phAssetLocalID: "ph-a")
+        XCTAssertEqual(db.asset(for: a.assetHash)?.vaultCopyState, LocalCopyState.none)
+
+        // P0-1: Deleting collection clears `.queued` for now-unreferenced asset b
+        db.deleteCollection(id: col.id)
+        XCTAssertEqual(db.asset(for: b.assetHash)?.vaultCopyState, LocalCopyState.none)
+
+        // P1-6: Reopening DB resets stale `.downloading` -> `.queued`
+        let db2 = LibraryDatabase(url: tempDir.appendingPathComponent("library.sqlite"))
+        XCTAssertEqual(db2.asset(for: c.assetHash)?.vaultCopyState, .queued)
+    }
+
+    func testThumbClearAndOrphanPruneProtectLocalAndCollectedAssets() {
+        let camOnly = makeItem(objID: 1, stem: "P1000801", wallClock: "20261227_140001")
+        let downloaded = makeItem(objID: 2, stem: "P1000802", wallClock: "20261227_140002")
+        let favorited = makeItem(objID: 3, stem: "P1000803", wallClock: "20261227_140003")
+        let inCol = makeItem(objID: 4, stem: "P1000804", wallClock: "20261227_140004")
+        let deletedOrphan = makeItem(objID: 5, stem: "P1000805", wallClock: "20261227_140005")
+        let items = [camOnly, downloaded, favorited, inCol, deletedOrphan]
+        _ = db.reconcileCatalog(liveItems: items, scannedSlots: [0], cameraID: "S5")
+        for it in items {
+            db.markPersistentThumb(assetHash: it.assetHash, hasThumb: true)
+        }
+        db.markDownloadedToPhotos(assetHash: downloaded.assetHash, phAssetLocalID: "ph-dl")
+        _ = db.toggleFavorite(assetHash: favorited.assetHash)
+        let col = db.createCollection(title: "Keep")
+        db.addAssets([inCol.assetHash], toCollection: col.id)
+        db.markDeletedOnCamera(assetHash: deletedOrphan.assetHash, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
+        db.markDeletedOnCamera(assetHash: downloaded.assetHash, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
+
+        XCTAssertEqual(db.countOrphanedDeletedThumbs(), 1)
+        let cleared = db.clearAllCameraOnlyThumbFlags()
+        XCTAssertEqual(Set(cleared), Set([camOnly.assetHash, deletedOrphan.assetHash]))
+        XCTAssertEqual(db.asset(for: downloaded.assetHash)?.hasPersistentThumb, true)
+        XCTAssertEqual(db.asset(for: favorited.assetHash)?.hasPersistentThumb, true)
+        XCTAssertEqual(db.asset(for: inCol.assetHash)?.hasPersistentThumb, true)
+
+        let pruned = db.pruneOrphanedDeletedAssets()
+        XCTAssertEqual(pruned, [deletedOrphan.assetHash])
+        XCTAssertNil(db.asset(for: deletedOrphan.assetHash))
+        XCTAssertNotNil(db.asset(for: downloaded.assetHash))
+    }
+
+    func testGridScrubSelectionEdgeCases() {
+        var state = GridScrubSelectionState()
+        let emptySel = state.begin(at: 0, orderedHashes: [], currentSelection: ["keep"])
+        XCTAssertFalse(state.isActive)
+        XCTAssertEqual(emptySel, ["keep"])
+
+        let hashes = ["a", "b", "c"]
+        let oobSel = state.begin(at: 99, orderedHashes: hashes, currentSelection: ["a"])
+        XCTAssertFalse(state.isActive)
+        XCTAssertEqual(oobSel, ["a"])
+
+        let started = state.begin(at: 1, orderedHashes: hashes, currentSelection: [])
+        XCTAssertEqual(started, ["b"])
+        let badUpdate = state.update(to: -1, orderedHashes: hashes)
+        XCTAssertEqual(badUpdate, [])
+        state.end()
     }
 
     func testDeleteWireParity44Bytes() {
