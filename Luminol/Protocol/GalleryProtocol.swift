@@ -37,6 +37,8 @@ enum GalleryProtocol {
         case cancel     = 0x07
         case setPerf    = 0x08
         case ping       = 0x09
+        case delete     = 0x0A
+        case pollStatus = 0x0B
     }
 
     // Response / Event types (Camera -> iOS)
@@ -50,6 +52,8 @@ enum GalleryProtocol {
         case tcpChunk   = 0x87
         case perf       = 0x88
         case pong       = 0x89
+        case delete     = 0x8A
+        case status     = 0x8B
         case error      = 0xFF
     }
 
@@ -62,6 +66,36 @@ enum GalleryProtocol {
         case oom       = 5
         case cancelled = 6
         case unsup     = 7
+        case protected = 8
+    }
+
+    struct DeleteMask: OptionSet {
+        let rawValue: UInt8
+        static let jpg = DeleteMask(rawValue: 1 << 0)
+        static let raw = DeleteMask(rawValue: 1 << 1)
+        static let all: DeleteMask = [.jpg, .raw]
+    }
+
+    static let deleteReqWireSize = 44
+    static let deleteRspWireSize = 8
+    static let statusRspWireSize = 16
+
+    struct StatusFlags: OptionSet {
+        let rawValue: UInt32
+        static let shotSettling = StatusFlags(rawValue: 1 << 0)
+        static let scanActive   = StatusFlags(rawValue: 1 << 1)
+        static let busy         = StatusFlags(rawValue: 1 << 2)
+    }
+
+    struct StatusResponse: Equatable {
+        let changeSeq: UInt32
+        let sd1Count: UInt32
+        let sd2Count: UInt32
+        let flags: UInt32
+
+        var isShotSettling: Bool { (flags & StatusFlags.shotSettling.rawValue) != 0 }
+        var isScanActive: Bool   { (flags & StatusFlags.scanActive.rawValue) != 0 }
+        var isBusy: Bool         { (flags & StatusFlags.busy.rawValue) != 0 }
     }
 
     enum AssetKind: UInt8 {
@@ -90,6 +124,8 @@ enum GalleryProtocol {
         static let sd2        = Capabilities(rawValue: 1 << 3)
         static let rw2Preview = Capabilities(rawValue: 1 << 4)
         static let exifGPS    = Capabilities(rawValue: 1 << 5)
+        static let delete     = Capabilities(rawValue: 1 << 6)
+        static let liveSync   = Capabilities(rawValue: 1 << 7)
     }
 
     struct ExifFlags: OptionSet {
@@ -124,6 +160,19 @@ enum GalleryProtocol {
         var isHighSpeed: Bool {
             (capabilities & Capabilities.highSpeed.rawValue) != 0
         }
+        var supportsDelete: Bool {
+            (capabilities & Capabilities.delete.rawValue) != 0
+        }
+        var supportsLiveSync: Bool {
+            (capabilities & Capabilities.liveSync.rawValue) != 0
+        }
+    }
+
+    struct DeleteResponse: Equatable {
+        let status: UInt8
+        let deletedMask: DeleteMask
+        let remainingMediaType: UInt8
+        let objID: UInt32
     }
 
     struct ThumbBatchResponse: Equatable {
@@ -261,6 +310,53 @@ enum GalleryProtocol {
         Data([highSpeed ? 1 : 0, 0, 0, 0])
     }
 
+    /// Encodes a 44-byte verified delete request matching `s5_gal_proto.h`:
+    /// [0..3] obj_id | [4] slot_idx | [5] delete_mask | [6] media_type | [7] rsv
+    /// [8..11] jpg_size | [12..15] raw_size | [16..23] dir[8] | [24..39] stem[16] | [40..43] rsv2
+    static func encodeDeletePayload(item: CameraPhotoItem, mask: DeleteMask) -> Data {
+        var d = Data(repeating: 0, count: deleteReqWireSize)
+        func writeU32(_ off: Int, _ v: UInt32) {
+            d[off + 0] = UInt8(v & 0xFF)
+            d[off + 1] = UInt8((v >> 8) & 0xFF)
+            d[off + 2] = UInt8((v >> 16) & 0xFF)
+            d[off + 3] = UInt8((v >> 24) & 0xFF)
+        }
+        func writeASCII(_ off: Int, _ str: String, maxLen: Int) {
+            let bytes = Array(str.utf8.prefix(maxLen))
+            for i in 0..<bytes.count { d[off + i] = bytes[i] }
+        }
+        writeU32(0, item.objID)
+        d[4] = UInt8(item.slotIndex & 0xFF)
+        d[5] = mask.rawValue
+        d[6] = item.mediaType.rawValue
+        d[7] = 0
+        writeU32(8, item.jpgSize)
+        writeU32(12, item.rawSize)
+        writeASCII(16, item.dirName, maxLen: 8)
+        writeASCII(24, item.stem, maxLen: 16)
+        return d
+    }
+
+    static func decodeDeleteResponse(_ data: Data) -> DeleteResponse? {
+        guard data.count >= deleteRspWireSize else { return nil }
+        return DeleteResponse(
+            status: data[data.startIndex + 0],
+            deletedMask: DeleteMask(rawValue: data[data.startIndex + 1]),
+            remainingMediaType: data[data.startIndex + 2],
+            objID: readU32LE(data, at: 4)
+        )
+    }
+
+    static func decodeStatusResponse(_ data: Data) -> StatusResponse? {
+        guard data.count >= statusRspWireSize else { return nil }
+        return StatusResponse(
+            changeSeq: readU32LE(data, at: 0),
+            sd1Count: readU32LE(data, at: 4),
+            sd2Count: readU32LE(data, at: 8),
+            flags: readU32LE(data, at: 12)
+        )
+    }
+
     // MARK: - Control Responses
 
     static func decodeHelloResponse(_ data: Data) -> HelloResponse? {
@@ -302,13 +398,25 @@ enum GalleryProtocol {
             let stem = readCString(data, at: off + 24, maxLen: 16)
             let dirName = readCString(data, at: off + 40, maxLen: 8)
 
+            let safeYear = (2000...2099).contains(year) ? year : 2026
+            let safeMonth = (1...12).contains(month) ? month : 1
+            let safeDay = (1...31).contains(day) ? day : 1
+            let safeHour = (0...23).contains(hour) ? hour : 0
+            let safeMin = (0...59).contains(minute) ? minute : 0
+            let safeSec = (0...59).contains(second) ? second : 0
+
+            let wallClock = String(
+                format: "%04d%02d%02d_%02d%02d%02d",
+                safeYear, safeMonth, safeDay, safeHour, safeMin, safeSec
+            )
+
             var comps = DateComponents()
-            comps.year = (2000...2099).contains(year) ? year : 2026
-            comps.month = (1...12).contains(month) ? month : 1
-            comps.day = (1...31).contains(day) ? day : 1
-            comps.hour = (0...23).contains(hour) ? hour : 0
-            comps.minute = (0...59).contains(minute) ? minute : 0
-            comps.second = (0...59).contains(second) ? second : 0
+            comps.year = safeYear
+            comps.month = safeMonth
+            comps.day = safeDay
+            comps.hour = safeHour
+            comps.minute = safeMin
+            comps.second = safeSec
             let captureDate = Calendar.current.date(from: comps) ?? Date(timeIntervalSince1970: 0)
 
             items.append(CameraPhotoItem(
@@ -320,8 +428,10 @@ enum GalleryProtocol {
                 jpgSize: jpgSize,
                 rawSize: rawSize,
                 captureDate: captureDate,
+                captureWallClock: wallClock,
                 isHSP: (flags & 1) != 0,
-                knownHasGPS: (flags & 2) != 0
+                knownHasGPS: (flags & 2) != 0,
+                isProtected: (flags & 4) != 0
             ))
         }
         return (total, start, items)

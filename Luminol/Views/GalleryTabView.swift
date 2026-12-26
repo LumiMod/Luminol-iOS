@@ -1,15 +1,28 @@
 import SwiftUI
 
-/// Main Gallery tab: LAN/AP auto-discovery, BUDP fast connection, SD1/SD2 filterable
-/// date-grouped photo grid, multi-select batch download, and full-screen streaming viewer.
+/// Offline-first Gallery tab:
+///   - Compact Camera Online/Offline status pill (never locks you out of local photos!)
+///   - 3-mode switcher: All Photos / Downloaded / Collections
+///   - Deterministic date-grouped 3-column grid with context menus & multi-select
+///   - Default 1-tap JPG download (zero prompt!) + optional JPG+RAW / RAW-only menu
+///   - Two-step confirmed safe deletion on camera
 struct GalleryTabView: View {
     @EnvironmentObject private var bleManager: BLEGeotagManager
     @StateObject private var store = GalleryStore.shared
 
-    @State private var selectedViewerItem: CameraPhotoItem? = nil
+    @State private var viewerContext: ViewerContext? = nil
     @State private var isSelecting = false
-    @State private var selectedKeys: Set<String> = []
-    @State private var showBatchDownloadOptions = false
+    @State private var selectedHashes: Set<String> = []
+    @State private var showConnectSheet = false
+    @State private var showAddToCollectionSheet = false
+    @State private var pendingDeleteAssets: [LibraryAsset] = []
+    @State private var scrubFrameStore = GridScrubFrameStore()
+
+    private struct ViewerContext: Identifiable {
+        let id = UUID()
+        let items: [LibraryAsset]
+        let initialHash: String
+    }
 
     private var lang: AppLanguage { bleManager.appLanguage }
 
@@ -25,13 +38,29 @@ struct GalleryTabView: View {
         return f
     }()
 
+    private var activeGridAssets: [LibraryAsset] {
+        switch store.viewMode {
+        case .allPhotos: return store.allPhotosDisplayAssets
+        case .downloaded: return store.downloadedAssets
+        case .collections: return []
+        }
+    }
+
+    private var selectedAssets: [LibraryAsset] {
+        activeGridAssets.filter { selectedHashes.contains($0.assetHash) }
+    }
+
+    private var shouldShowFullScreenConnect: Bool {
+        !store.connectionState.isConnected && store.allAssets.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if store.connectionState.isConnected {
-                    connectedGalleryBody
+                if shouldShowFullScreenConnect {
+                    ConnectCameraListView(store: store, bleManager: bleManager, lang: lang)
                 } else {
-                    disconnectedConnectView
+                    libraryMainBody
                 }
             }
             .navigationTitle(lang.t("Gallery", "相机相册"))
@@ -50,39 +79,61 @@ struct GalleryTabView: View {
                     }
                     if let dl = store.downloadTask {
                         batchDownloadBar(dl)
-                    } else if isSelecting && !selectedKeys.isEmpty {
-                        selectionActionBar
+                    } else if isSelecting && store.viewMode != .collections {
+                        if selectedHashes.isEmpty {
+                            Text(lang.t(
+                                "Tap or hold & drag to select photos",
+                                "轻点选择，或按住片刻滑动批量选择"
+                            ))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                        } else {
+                            selectionActionBar
+                        }
                     }
                 }
                 .padding(.bottom, 10)
             }
-            .fullScreenCover(item: $selectedViewerItem) { item in
+            .fullScreenCover(item: $viewerContext) { ctx in
                 PhotoViewerView(
                     store: store,
-                    items: store.filteredItems,
-                    initialKey: item.cacheKey,
+                    items: ctx.items,
+                    initialHash: ctx.initialHash,
                     lang: lang
                 )
             }
-            .confirmationDialog(
-                lang.t("Download \(selectedKeys.count) Selected", "下载已选 \(selectedKeys.count) 张"),
-                isPresented: $showBatchDownloadOptions,
-                titleVisibility: .visible
-            ) {
-                let picked = store.filteredItems.filter { selectedKeys.contains($0.cacheKey) }
-                Button(lang.t("Download JPEG / Video", "下载原图 JPEG / 视频")) {
-                    store.downloadAndSave(items: picked, preferRAW: false, lang: lang)
+            .sheet(isPresented: $showConnectSheet) {
+                NavigationStack {
+                    ConnectCameraListView(store: store, bleManager: bleManager, lang: lang)
+                        .navigationTitle(lang.t("Connect Camera", "连接相机"))
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(lang.t("Done", "完成")) { showConnectSheet = false }
+                            }
+                        }
+                }
+                .onChange(of: store.connectionState) { state in
+                    if state.isConnected { showConnectSheet = false }
+                }
+            }
+            .sheet(isPresented: $showAddToCollectionSheet) {
+                AddToCollectionSheet(store: store, assets: selectedAssets, lang: lang)
+            }
+            .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
+                Task {
+                    _ = await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang)
                     isSelecting = false
-                    selectedKeys.removeAll()
+                    selectedHashes.removeAll()
                 }
-                if picked.contains(where: { $0.mediaType.hasRAW }) {
-                    Button(lang.t("Download RAW (.RW2)", "下载原图 RAW (.RW2)")) {
-                        store.downloadAndSave(items: picked, preferRAW: true, lang: lang)
-                        isSelecting = false
-                        selectedKeys.removeAll()
-                    }
-                }
-                Button(lang.t("Cancel", "取消"), role: .cancel) {}
+            }
+            .onChange(of: store.viewMode) { _ in
+                isSelecting = false
+                selectedHashes.removeAll()
             }
             .onAppear {
                 store.startAutoDiscoveryLoop()
@@ -97,32 +148,58 @@ struct GalleryTabView: View {
 
     @ToolbarContentBuilder
     private var galleryToolbar: some ToolbarContent {
-        if store.connectionState.isConnected {
+        if !shouldShowFullScreenConnect && store.viewMode != .collections && !activeGridAssets.isEmpty {
             ToolbarItem(placement: .topBarLeading) {
-                Button(isSelecting ? lang.t("Cancel", "取消") : lang.t("Select", "选择")) {
-                    isSelecting.toggle()
-                    if !isSelecting { selectedKeys.removeAll() }
+                HStack(spacing: 12) {
+                    Button(isSelecting ? lang.t("Cancel", "取消") : lang.t("Select", "选择")) {
+                        isSelecting.toggle()
+                        if !isSelecting { selectedHashes.removeAll() }
+                    }
+                    if isSelecting {
+                        let allHashes = Set(activeGridAssets.map(\.assetHash))
+                        let allPicked = !allHashes.isEmpty && allHashes.isSubset(of: selectedHashes)
+                        Button(allPicked ? lang.t("None", "全不选") : lang.t("All", "全选")) {
+                            if allPicked {
+                                selectedHashes.removeAll()
+                            } else {
+                                selectedHashes = allHashes
+                            }
+                        }
+                        .font(.subheadline)
+                    }
                 }
             }
+        }
+
+        if store.connectionState.isConnected {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        Task { await store.reloadCatalog(forceRescan: true) }
+                        Task { await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang) }
                     } label: {
                         Label(lang.t("Refresh Photos", "刷新照片列表"), systemImage: "arrow.clockwise")
                     }
                     Button {
                         store.toggleHighSpeedMode()
                     } label: {
-                        Label(
-                            lang.t("High-Speed Transfer", "切换高速传输"),
-                            systemImage: "bolt.circle"
-                        )
+                        Label(lang.t("High-Speed Transfer", "切换高速传输"), systemImage: "bolt.circle")
+                    }
+                    if store.cameraSupportsLiveSync {
+                        Button {
+                            store.liveAutoSync.toggle()
+                        } label: {
+                            Label(
+                                store.liveAutoSync
+                                    ? lang.t("Pause Live Auto-Update", "暂停边拍边更新")
+                                    : lang.t("Enable Live Auto-Update", "开启边拍边更新"),
+                                systemImage: store.liveAutoSync ? "dot.radiowaves.left.and.right" : "pause.circle"
+                            )
+                        }
                     }
                     Divider()
                     Button(role: .destructive) {
                         isSelecting = false
-                        selectedKeys.removeAll()
+                        selectedHashes.removeAll()
                         store.disconnect()
                     } label: {
                         Label(lang.t("Disconnect", "断开连接"), systemImage: "wifi.slash")
@@ -134,17 +211,442 @@ struct GalleryTabView: View {
         } else {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    store.discoverCameras()
+                    if shouldShowFullScreenConnect {
+                        store.discoverCameras()
+                    } else {
+                        showConnectSheet = true
+                    }
                 } label: {
-                    Label(lang.t("Scan", "搜索"), systemImage: "wifi")
+                    Label(lang.t("Connect", "连接"), systemImage: "wifi")
                 }
             }
         }
     }
 
-    // MARK: - Disconnected / Discovery View
+    // MARK: - Offline-First Library Body
 
-    private var disconnectedConnectView: some View {
+    private var libraryMainBody: some View {
+        VStack(spacing: 0) {
+            statusAndModeHeader
+
+            switch store.viewMode {
+            case .allPhotos:
+                photoGridSection(
+                    assets: store.allPhotosDisplayAssets,
+                    emptyIcon: "photo.on.rectangle.angled",
+                    emptyText: store.connectionState.isConnected
+                        ? lang.t("No matching photos", "暂无符合条件的照片")
+                        : lang.t("No cached photos yet. Connect your camera to browse.", "暂无缓存照片，连接相机即可浏览。")
+                )
+            case .downloaded:
+                photoGridSection(
+                    assets: store.downloadedAssets,
+                    emptyIcon: "arrow.down.circle",
+                    emptyText: lang.t(
+                        "No downloaded or copied photos yet.\nTap Download or Favorite a photo to keep it offline.",
+                        "暂无已下载或本地拷贝的照片。\n点击「下载」或「收藏」即可离线回看。"
+                    )
+                )
+            case .collections:
+                CollectionsView(store: store, lang: lang)
+            }
+        }
+    }
+
+    private var statusAndModeHeader: some View {
+        VStack(spacing: 8) {
+            // Compact Online / Offline Status Strip
+            if case .connected(let host, let model, _, let highSpeed) = store.connectionState {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 8, height: 8)
+                    Text(bleManager.debugMode ? "\(model) · \(host)" : model)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if store.activeBackgroundCopyHash != nil {
+                        HStack(spacing: 4) {
+                            ProgressView().scaleEffect(0.55)
+                            Text(lang.t("Copying", "拷贝中"))
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if store.liveAutoSync && store.cameraSupportsLiveSync {
+                        Label(lang.t("Live", "实时"), systemImage: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.18))
+                            .foregroundStyle(.blue)
+                            .clipShape(Capsule())
+                    }
+                    if highSpeed {
+                        Label(lang.t("Fast", "高速"), systemImage: "bolt.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.18))
+                            .foregroundStyle(.green)
+                            .clipShape(Capsule())
+                    }
+                    if bleManager.debugMode && store.lastSpeedMBps > 0.1 {
+                        Text(String(format: "%.1f MB/s", store.lastSpeedMBps))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+            } else {
+                Button {
+                    showConnectSheet = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: store.discoveredCameras.isEmpty ? "wifi.slash" : "camera.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(store.discoveredCameras.isEmpty ? Color.secondary : Color.green)
+                        if let found = store.discoveredCameras.first {
+                            Text(lang.t(
+                                "\(found.name) nearby · Tap to connect",
+                                "发现 \(found.name) · 点击连接"
+                            ))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        } else {
+                            Text(lang.t(
+                                "Camera offline · Viewing local library · Tap to connect",
+                                "相机未连接 · 正在浏览本地相册 · 点击连接"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Primary 3-Mode Switcher: All / Downloaded / Collections
+            Picker("Mode", selection: $store.viewMode) {
+                ForEach(GalleryViewMode.allCases) { mode in
+                    Text(mode.title(in: lang)).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
+
+            // Secondary filter row
+            if store.viewMode == .allPhotos && store.connectionState.isConnected && store.hasBothSlots {
+                Picker("Slot", selection: $store.slotFilter) {
+                    ForEach(GallerySlotFilter.allCases) { s in
+                        Text(s.title(in: lang)).tag(s)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+            } else if store.viewMode == .downloaded {
+                Picker("Filter", selection: $store.downloadedFilter) {
+                    ForEach(DownloadedFilterMode.allCases) { f in
+                        Text(f.title(in: lang)).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+            }
+
+            Divider()
+        }
+        .background(Color(UIColor.systemBackground))
+    }
+
+    @ViewBuilder
+    private func photoGridSection(assets: [LibraryAsset], emptyIcon: String, emptyText: String) -> some View {
+        if store.isLoadingList && assets.isEmpty && store.viewMode == .allPhotos {
+            Spacer()
+            ProgressView(lang.t("Loading camera catalog...", "正在加载相机相册目录..."))
+            Spacer()
+        } else if assets.isEmpty {
+            Spacer()
+            VStack(spacing: 10) {
+                Image(systemName: emptyIcon)
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text(emptyText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+            Spacer()
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(groupByDate(assets), id: \.dateTitle) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(group.dateTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(group.items.count)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 4)
+
+                            LazyVGrid(columns: gridColumns, spacing: 2) {
+                                ForEach(group.items) { asset in
+                                    LibraryGridCell(
+                                        asset: asset,
+                                        thumbnail: store.thumbnails[asset.assetHash],
+                                        isLiveOnCamera: store.isAssetLiveOnCamera(asset.assetHash),
+                                        isCopyingToVault: store.activeBackgroundCopyHash == asset.assetHash,
+                                        isSelecting: isSelecting,
+                                        isSelected: selectedHashes.contains(asset.assetHash)
+                                    )
+                                    .onAppear {
+                                        store.requestThumbnailIfNeeded(for: asset)
+                                    }
+                                    .trackScrubCellFrame(id: asset.assetHash, enabled: isSelecting)
+                                    .onTapGesture {
+                                        if isSelecting {
+                                            if selectedHashes.contains(asset.assetHash) {
+                                                selectedHashes.remove(asset.assetHash)
+                                            } else {
+                                                selectedHashes.insert(asset.assetHash)
+                                            }
+                                        } else {
+                                            viewerContext = ViewerContext(items: assets, initialHash: asset.assetHash)
+                                        }
+                                    }
+                                    .conditionalContextMenu(enabled: !isSelecting) {
+                                        gridContextMenu(for: asset)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 84)
+                .onPreferenceChange(GridScrubFramesKey.self) { scrubFrameStore.frames = $0 }
+                .background(
+                    ScrollViewScrubBridge(
+                        isEnabled: isSelecting,
+                        orderedHashes: assets.map(\.assetHash),
+                        frameStore: scrubFrameStore,
+                        selectedHashes: $selectedHashes
+                    )
+                )
+            }
+            .refreshable {
+                if store.connectionState.isConnected {
+                    await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func gridContextMenu(for asset: LibraryAsset) -> some View {
+        Button {
+            _ = store.toggleFavorite(for: asset)
+        } label: {
+            Label(
+                asset.isFavorited ? lang.t("Unfavorite", "取消收藏") : lang.t("Favorite", "收藏"),
+                systemImage: asset.isFavorited ? "heart.slash" : "heart"
+            )
+        }
+
+        Button {
+            selectedHashes = [asset.assetHash]
+            showAddToCollectionSheet = true
+        } label: {
+            Label(lang.t("Add to Collection...", "添加到收藏集..."), systemImage: "folder.badge.plus")
+        }
+
+        Divider()
+
+        // Default 1-tap JPG Download (no confirmation prompt!)
+        Button {
+            store.downloadAndSave(assets: [asset], format: .jpg, lang: lang)
+        } label: {
+            Label(
+                asset.mediaType.isVideo ? lang.t("Download Video", "下载视频") : lang.t("Download JPG", "下载 JPG"),
+                systemImage: "arrow.down.circle"
+            )
+        }
+
+        if asset.mediaType == .rawJpeg {
+            Button {
+                store.downloadAndSave(assets: [asset], format: .jpgAndRaw, lang: lang)
+            } label: {
+                Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
+            }
+        }
+        if asset.mediaType.hasRAW {
+            Button {
+                store.downloadAndSave(assets: [asset], format: .rawOnly, lang: lang)
+            } label: {
+                Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
+            }
+        }
+
+        if store.connectionState.isConnected && store.cameraSupportsDelete && store.isAssetLiveOnCamera(asset.assetHash) {
+            Divider()
+            Button(role: .destructive) {
+                pendingDeleteAssets = [asset]
+            } label: {
+                Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
+            }
+        }
+    }
+
+    private func groupByDate(_ assets: [LibraryAsset]) -> [(dateTitle: String, items: [LibraryAsset])] {
+        var order: [String] = []
+        var dict: [String: [LibraryAsset]] = [:]
+        for a in assets {
+            let key = Self.dayHeaderFmt.string(from: a.captureDate)
+            if dict[key] == nil {
+                order.append(key)
+                dict[key] = []
+            }
+            dict[key]?.append(a)
+        }
+        return order.map { ($0, dict[$0] ?? []) }
+    }
+
+    // MARK: - Selection & Batch Download Bars
+
+    private var selectionActionBar: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text(lang.t("\(selectedHashes.count) selected", "已选 \(selectedHashes.count) 张"))
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
+                    Menu {
+                        Button(lang.t("Download JPG + RAW", "下载 JPG + RAW")) {
+                            store.downloadAndSave(assets: selectedAssets, format: .jpgAndRaw, lang: lang)
+                            isSelecting = false
+                            selectedHashes.removeAll()
+                        }
+                        Button(lang.t("Download RAW Only", "仅下载 RAW (.RW2)")) {
+                            store.downloadAndSave(assets: selectedAssets, format: .rawOnly, lang: lang)
+                            isSelecting = false
+                            selectedHashes.removeAll()
+                        }
+                    } label: {
+                        Label(lang.t("RAW Options", "RAW 格式"), systemImage: "ellipsis.circle")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                // 1. Batch Download (default 1-tap JPG, zero prompt!)
+                Button {
+                    store.downloadAndSave(assets: selectedAssets, format: .jpg, lang: lang)
+                    isSelecting = false
+                    selectedHashes.removeAll()
+                } label: {
+                    Label(lang.t("Download", "下载"), systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                // 2. Batch Add to Favorites / Collection
+                Menu {
+                    Button {
+                        store.addAssets(selectedAssets, toCollection: PhotoCollection.favoritesID, lang: lang)
+                        isSelecting = false
+                        selectedHashes.removeAll()
+                    } label: {
+                        Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart.fill")
+                    }
+                    Button {
+                        showAddToCollectionSheet = true
+                    } label: {
+                        Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
+                    }
+                } label: {
+                    Label(lang.t("Collect", "收藏夹"), systemImage: "heart.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                // 3. Batch Delete from Camera (2-step confirmed!)
+                if store.connectionState.isConnected && store.cameraSupportsDelete &&
+                    selectedAssets.contains(where: { store.isAssetLiveOnCamera($0.assetHash) }) {
+                    Button(role: .destructive) {
+                        pendingDeleteAssets = selectedAssets.filter { store.isAssetLiveOnCamera($0.assetHash) }
+                    } label: {
+                        Label(lang.t("Delete", "删除"), systemImage: "trash.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 12)
+    }
+
+    private func batchDownloadBar(_ dl: GalleryDownloadTaskState) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(lang.t(
+                    "Saving \(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))",
+                    "正在保存 \(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))"
+                ))
+                .font(.caption.weight(.semibold))
+                Spacer()
+                Text("\(Int(dl.fraction * 100))%")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Button {
+                    store.cancelDownload()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ProgressView(value: dl.fraction)
+                .tint(.green)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 12)
+    }
+}
+
+/// Reusable Camera Discovery / Hotspot / Manual IP connection list.
+private struct ConnectCameraListView: View {
+    @ObservedObject var store: GalleryStore
+    @ObservedObject var bleManager: BLEGeotagManager
+    let lang: AppLanguage
+
+    var body: some View {
         List {
             Section {
                 HStack(spacing: 12) {
@@ -284,284 +786,5 @@ struct GalleryTabView: View {
             }
         }
         .listStyle(.insetGrouped)
-    }
-
-    // MARK: - Connected Album Grid
-
-    private var connectedGalleryBody: some View {
-        VStack(spacing: 0) {
-            statusAndFilterHeader
-
-            if store.isLoadingList && store.items.isEmpty {
-                Spacer()
-                ProgressView(lang.t("Loading camera catalog...", "正在加载相机相册目录..."))
-                Spacer()
-            } else if store.filteredItems.isEmpty {
-                Spacer()
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                    Text(lang.t("No matching photos", "暂无符合条件的照片"))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14, pinnedViews: []) {
-                        ForEach(groupedByDate, id: \.dateTitle) { group in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(group.dateTitle)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text("\(group.items.count)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.top, 4)
-
-                                LazyVGrid(columns: gridColumns, spacing: 2) {
-                                    ForEach(group.items) { item in
-                                        GalleryGridCell(
-                                            item: item,
-                                            thumbnail: store.thumbnails[item.cacheKey],
-                                            hasGPS: item.knownHasGPS || (store.metadataByKey[item.cacheKey]?.hasGPS == true),
-                                            isSaved: store.savedKeys.contains(item.cacheKey),
-                                            isSelecting: isSelecting,
-                                            isSelected: selectedKeys.contains(item.cacheKey)
-                                        )
-                                        .onAppear {
-                                            store.requestThumbnailIfNeeded(for: item)
-                                        }
-                                        .onTapGesture {
-                                            if isSelecting {
-                                                if selectedKeys.contains(item.cacheKey) {
-                                                    selectedKeys.remove(item.cacheKey)
-                                                } else {
-                                                    selectedKeys.insert(item.cacheKey)
-                                                }
-                                            } else {
-                                                selectedViewerItem = item
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.bottom, 80)
-                }
-                .refreshable {
-                    await store.reloadCatalog(forceRescan: true)
-                }
-            }
-        }
-    }
-
-    private var statusAndFilterHeader: some View {
-        VStack(spacing: 8) {
-            if case .connected(let host, let model, _, let highSpeed) = store.connectionState {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 8, height: 8)
-                    Text(bleManager.debugMode ? "\(model) · \(host)" : model)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    if !store.filteredItems.isEmpty {
-                        Text(lang.t("\(store.filteredItems.count) items", "共 \(store.filteredItems.count) 项"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if highSpeed {
-                        Label(lang.t("Fast", "高速"), systemImage: "bolt.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.18))
-                            .foregroundStyle(.green)
-                            .clipShape(Capsule())
-                    }
-                    if bleManager.debugMode && store.lastSpeedMBps > 0.1 {
-                        Text(String(format: "%.1f MB/s", store.lastSpeedMBps))
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-                .padding(.bottom, store.hasBothSlots ? 0 : 6)
-            }
-
-            if store.hasBothSlots {
-                Picker("Slot", selection: $store.slotFilter) {
-                    ForEach(GallerySlotFilter.allCases) { s in
-                        Text(s.title(in: lang)).tag(s)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-            }
-
-            Divider()
-        }
-        .background(Color(UIColor.systemBackground))
-    }
-
-    private var groupedByDate: [(dateTitle: String, items: [CameraPhotoItem])] {
-        var order: [String] = []
-        var dict: [String: [CameraPhotoItem]] = [:]
-        for it in store.filteredItems {
-            let key = Self.dayHeaderFmt.string(from: it.captureDate)
-            if dict[key] == nil {
-                order.append(key)
-                dict[key] = []
-            }
-            dict[key]?.append(it)
-        }
-        return order.map { ($0, dict[$0] ?? []) }
-    }
-
-    // MARK: - Selection & Batch Download Bars
-
-    private var selectionActionBar: some View {
-        HStack(spacing: 14) {
-            Text(lang.t("\(selectedKeys.count) selected", "已选 \(selectedKeys.count) 项"))
-                .font(.subheadline.weight(.semibold))
-            Spacer()
-            Button {
-                showBatchDownloadOptions = true
-            } label: {
-                Label(lang.t("Download", "批量下载"), systemImage: "arrow.down.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal, 12)
-    }
-
-    private func batchDownloadBar(_ dl: GalleryDownloadTaskState) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(lang.t(
-                    "Saving \(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))",
-                    "正在保存 \(dl.fileName) (\(dl.batchIndex)/\(dl.batchTotal))"
-                ))
-                .font(.caption.weight(.semibold))
-                Spacer()
-                Text("\(Int(dl.fraction * 100))%")
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Button {
-                    store.cancelDownload()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            ProgressView(value: dl.fraction)
-                .tint(.green)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal, 12)
-    }
-}
-
-private struct GalleryGridCell: View {
-    let item: CameraPhotoItem
-    let thumbnail: UIImage?
-    let hasGPS: Bool
-    let isSaved: Bool
-    let isSelecting: Bool
-    let isSelected: Bool
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.white.opacity(0.06)
-
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.width)
-                        .clipped()
-                } else {
-                    Image(systemName: item.mediaType.isVideo ? "video" : "photo")
-                        .font(.title3)
-                        .foregroundStyle(.secondary.opacity(0.45))
-                }
-
-                // Top-left media badge (RAW / R+J / MP4)
-                VStack {
-                    HStack {
-                        if let badge = item.mediaType.badgeText {
-                            Text(badge)
-                                .font(.system(size: 9, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.68))
-                                .foregroundStyle(.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                        Spacer()
-                        if isSelecting {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .font(.body)
-                                .foregroundStyle(isSelected ? Color.accentColor : Color.white.opacity(0.85))
-                                .shadow(radius: 2)
-                        } else if isSaved {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                                .shadow(radius: 2)
-                        }
-                    }
-                    Spacer()
-                    HStack {
-                        if hasGPS {
-                            Image(systemName: "location.fill")
-                                .font(.system(size: 9))
-                                .padding(4)
-                                .background(Color.black.opacity(0.62))
-                                .foregroundStyle(.green)
-                                .clipShape(Circle())
-                        }
-                        Spacer()
-                        if item.slotIndex == 1 {
-                            Text("SD2")
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.black.opacity(0.62))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                        }
-                    }
-                }
-                .padding(5)
-
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 2)
-                        .stroke(Color.accentColor, lineWidth: 3)
-                }
-            }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .clipped()
     }
 }

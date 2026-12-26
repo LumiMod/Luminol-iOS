@@ -32,10 +32,52 @@ struct CameraPhotoItem: Identifiable, Hashable, Codable {
     let jpgSize: UInt32
     let rawSize: UInt32
     let captureDate: Date
+    let captureWallClock: String // Timezone-independent "YYYYMMDD_HHMMSS"
     let isHSP: Bool
     var knownHasGPS: Bool
+    let isProtected: Bool
 
-    var id: String { cacheKey }
+    init(
+        objID: UInt32,
+        slotIndex: Int,
+        mediaType: CameraMediaType,
+        stem: String,
+        dirName: String,
+        jpgSize: UInt32,
+        rawSize: UInt32,
+        captureDate: Date,
+        captureWallClock: String? = nil,
+        isHSP: Bool,
+        knownHasGPS: Bool,
+        isProtected: Bool = false
+    ) {
+        self.objID = objID
+        self.slotIndex = slotIndex
+        self.mediaType = mediaType
+        self.stem = stem
+        self.dirName = dirName
+        self.jpgSize = jpgSize
+        self.rawSize = rawSize
+        self.captureDate = captureDate
+        self.captureWallClock = captureWallClock ?? PhotoAssetHash.wallClock(from: captureDate)
+        self.isHSP = isHSP
+        self.knownHasGPS = knownHasGPS
+        self.isProtected = isProtected
+    }
+
+    var assetHash: String {
+        PhotoAssetHash.compute(
+            dirName: dirName,
+            stem: stem,
+            mediaType: mediaType,
+            jpgSize: UInt64(jpgSize),
+            rawSize: UInt64(rawSize),
+            captureWallClock: captureWallClock
+        )
+    }
+
+    /// Unique identity inside raw camera list (handles dual-slot identical backup files cleanly).
+    var id: String { "s\(slotIndex)_\(assetHash)" }
 
     var primaryFileName: String {
         switch mediaType {
@@ -55,10 +97,31 @@ struct CameraPhotoItem: Identifiable, Hashable, Codable {
         mediaType == .raw ? rawSize : jpgSize
     }
 
-    /// Stable cache fingerprint across sessions (invalidates automatically if card/file changes).
-    var cacheKey: String {
-        let ts = Int64(captureDate.timeIntervalSince1970)
-        return "s\(slotIndex)_\(dirName)_\(stem)_m\(mediaType.rawValue)_\(jpgSize)_\(rawSize)_\(ts)"
+    /// Timezone-independent deterministic SHA-256 fingerprint across sessions & slot swaps.
+    var cacheKey: String { assetHash }
+}
+
+enum DownloadFormatOption: String, CaseIterable, Identifiable {
+    case jpg
+    case jpgAndRaw
+    case rawOnly
+
+    var id: String { rawValue }
+}
+
+enum GalleryViewMode: Int, CaseIterable, Identifiable {
+    case allPhotos = 0
+    case downloaded = 1
+    case collections = 2
+
+    var id: Int { rawValue }
+
+    func title(in lang: AppLanguage) -> String {
+        switch self {
+        case .allPhotos:   return lang.t("All", "全部")
+        case .downloaded:  return lang.t("Downloaded", "已下载")
+        case .collections: return lang.t("Collections", "收藏集")
+        }
     }
 }
 
@@ -334,13 +397,19 @@ struct GalleryDownloadTaskState: Equatable {
 }
 
 func formatByteCount(_ bytes: UInt32) -> String {
-    let b = Double(bytes)
-    if b >= 1_048_576 {
+    formatByteCount64(Int64(bytes))
+}
+
+func formatByteCount64(_ bytes: Int64) -> String {
+    let b = Double(max(0, bytes))
+    if b >= 1_073_741_824 {
+        return String(format: "%.2f GB", b / 1_073_741_824.0)
+    } else if b >= 1_048_576 {
         return String(format: "%.1f MB", b / 1_048_576.0)
     } else if b >= 1024 {
         return String(format: "%.0f KB", b / 1024.0)
     }
-    return "\(bytes) B"
+    return "\(max(0, bytes)) B"
 }
 
 /// WGS-84 <-> GCJ-02 coordinate helper for Apple Maps (`MKMapView`) in Mainland China.
