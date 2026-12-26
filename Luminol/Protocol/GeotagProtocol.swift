@@ -46,12 +46,10 @@ enum GeotagProtocol {
     // MARK: - BLE Remote Wi-Fi Control (7C4E0005)
 
     enum WifiControlOp: UInt8, Equatable {
-        case query        = 0x00
-        case startAP5G    = 0x01
-        case startAP2G    = 0x02
-        case stopWifi     = 0x03
-        case setPerf      = 0x04
-        case startGallery = 0x05
+        case query     = 0x00
+        case startAP5G = 0x01
+        case startAP2G = 0x02
+        case stopWifi  = 0x03
     }
 
     struct WifiControlCmdFlags: OptionSet, Equatable {
@@ -98,6 +96,24 @@ enum GeotagProtocol {
         let ssid: String
         let psk: String
         let isTruncated: Bool
+
+        var withRedactedPSK: CameraWifiStatus {
+            guard !psk.isEmpty else { return self }
+            return CameraWifiStatus(
+                protoVersion: protoVersion,
+                state: state,
+                flags: flags,
+                bandGHz: bandGHz,
+                channel: channel,
+                errCode: errCode,
+                lastSeq: lastSeq,
+                ipAddress: ipAddress,
+                tcpPort: tcpPort,
+                ssid: ssid,
+                psk: "",
+                isTruncated: isTruncated
+            )
+        }
     }
 
     /// Encode a 16-byte LE native DC-S5 GPS packet (`S5GpsPkt16`).

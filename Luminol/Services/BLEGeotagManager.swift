@@ -479,6 +479,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 self.totalClocksSent = 0
                 self.cameraSupportsWifiControl = false
                 self.cameraWifiStatus = nil
+                self.lastJoinedHotspotSSID = nil
                 self.wifiJoinPhase = .idle
                 self.isFallbackScanActive = false
                 self.isNotifySubscribed = false
@@ -550,59 +551,57 @@ final class BLEGeotagManager: NSObject, ObservableObject {
 
     // MARK: - BLE Remote Wi-Fi Control & Auto-Join
 
+    private func writeWifiCommandLocked(
+        op: GeotagProtocol.WifiControlOp,
+        flags: GeotagProtocol.WifiControlCmdFlags
+    ) -> UInt8? {
+        guard let p = activePeripheral, p.state == .connected, let ch = wifiCtrlChar else {
+            return nil
+        }
+        wifiCmdSeq &+= 1
+        if wifiCmdSeq == 0 { wifiCmdSeq = 1 }
+        let seq = wifiCmdSeq
+        wifiTruncReadKey = 0xFFFF
+        let pkt = GeotagProtocol.encodeWifiCommand(op: op, flags: flags, seq: seq)
+        let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
+            ? .withResponse : .withoutResponse
+        p.writeValue(pkt, for: ch, type: writeType)
+        appendLog("TX WIFI_CTRL op=\(op.rawValue) flags=0x\(String(format: "%02X", flags.rawValue)) seq=\(seq)")
+        return seq
+    }
+
     func queryCameraWifiStatus() {
         bleQueue.async { [weak self] in
-            guard let self, let p = self.activePeripheral, p.state == .connected, let ch = self.wifiCtrlChar else {
+            guard let self, self.writeWifiCommandLocked(op: .query, flags: []) != nil,
+                  let p = self.activePeripheral, let ch = self.wifiCtrlChar,
+                  ch.properties.contains(.read) else {
                 return
             }
-            self.wifiCmdSeq &+= 1
-            if self.wifiCmdSeq == 0 { self.wifiCmdSeq = 1 }
-            let pkt = GeotagProtocol.encodeWifiCommand(op: .query, flags: [], seq: self.wifiCmdSeq)
-            let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
-                ? .withResponse : .withoutResponse
-            p.writeValue(pkt, for: ch, type: writeType)
-            if ch.properties.contains(.read) {
-                p.readValue(for: ch)
-            }
-            self.appendLog("TX WIFI_CTRL QUERY seq=\(self.wifiCmdSeq)")
+            p.readValue(for: ch)
         }
     }
 
-    func setCameraWifiHighSpeed(_ enabled: Bool) {
-        bleQueue.async { [weak self] in
-            guard let self, let p = self.activePeripheral, p.state == .connected, let ch = self.wifiCtrlChar else {
-                return
-            }
-            self.wifiCmdSeq &+= 1
-            if self.wifiCmdSeq == 0 { self.wifiCmdSeq = 1 }
-            let flags: GeotagProtocol.WifiControlCmdFlags = enabled ? [.highSpeed] : []
-            let pkt = GeotagProtocol.encodeWifiCommand(op: .setPerf, flags: flags, seq: self.wifiCmdSeq)
-            let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
-                ? .withResponse : .withoutResponse
-            p.writeValue(pkt, for: ch, type: writeType)
-            self.appendLog("TX WIFI_CTRL SET_PERF=\(enabled ? 1 : 0) seq=\(self.wifiCmdSeq)")
+    /// Clear any stale failure banner & scrub cached AP PSK once the album connects (auto or manual).
+    @MainActor
+    func handleGalleryConnected() {
+        if case .failed = wifiJoinPhase {
+            wifiJoinPhase = .idle
         }
-    }
-
-    func dismissWifiJoinStatus() {
-        DispatchQueue.main.async {
-            if !self.wifiJoinPhase.isBusy {
-                self.wifiJoinPhase = .idle
-            }
+        if let st = cameraWifiStatus, !st.psk.isEmpty {
+            cameraWifiStatus = st.withRedactedPSK
         }
     }
 
     /// Cancel an in-progress BLE Wi-Fi startup / hotspot join / album connect flow immediately.
+    @MainActor
     func cancelWifiJoinFlow() {
-        DispatchQueue.main.async {
-            self.wifiWorkflowTask?.cancel()
-            self.wifiWorkflowTask = nil
-            self.wifiWorkflowGen &+= 1
-            if case .connecting = GalleryStore.shared.connectionState {
-                GalleryStore.shared.disconnect()
-            }
-            self.wifiJoinPhase = .idle
+        wifiWorkflowTask?.cancel()
+        wifiWorkflowTask = nil
+        wifiWorkflowGen &+= 1
+        if case .connecting = GalleryStore.shared.connectionState {
+            GalleryStore.shared.disconnect()
         }
+        wifiJoinPhase = .idle
     }
 
     /// One-tap remote flow:
@@ -610,75 +609,74 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     /// 2. Wait for camera `AP_READY` (with unique per-camera SSID + PSK) or `STA_READY`.
     /// 3. Automatically join camera Wi-Fi via `NEHotspotConfigurationManager` (`joinOnce = true`).
     /// 4. Auto-connect `GalleryStore` to the camera's TCP album endpoint.
-    func enableCameraWifiAndConnect(band: Int = 5, autoConnectGallery: Bool = true) {
+    @MainActor
+    func enableCameraWifiAndConnect(band: Int = 5) {
+        guard !wifiJoinPhase.isBusy else { return }
         let targetBand = (band == 2) ? 2 : 5
-        DispatchQueue.main.async {
-            self.wifiWorkflowTask?.cancel()
-            self.wifiWorkflowGen &+= 1
-            let gen = self.wifiWorkflowGen
-            let lang = self.appLanguage
-            guard self.phase.isConnected, self.cameraSupportsWifiControl else {
-                self.wifiJoinPhase = .failed(lang.t(
-                    "Camera Bluetooth Wi-Fi control is not connected.",
-                    "相机蓝牙未连接或当前固件不支持蓝牙遥控 Wi-Fi。"
-                ))
-                return
-            }
-            self.wifiJoinPhase = .requestingCamera(bandGHz: targetBand)
-            self.wifiWorkflowTask = Task { [weak self] in
-                await self?.runEnableCameraWifiFlow(
-                    band: targetBand,
-                    autoConnectGallery: autoConnectGallery,
-                    gen: gen,
-                    lang: lang
-                )
-            }
+        let lang = appLanguage
+        guard phase.isConnected, cameraSupportsWifiControl else {
+            wifiJoinPhase = .failed(lang.t(
+                "Camera Bluetooth Wi-Fi control is not connected.",
+                "相机蓝牙未连接或当前固件不支持蓝牙遥控 Wi-Fi。"
+            ))
+            return
+        }
+
+        // BUG-1: If switching AP band while already connected, close old TCP socket before camera restarts hostapd.
+        if let cur = cameraWifiStatus, cur.state == .apReady, Int(cur.bandGHz) != targetBand,
+           GalleryStore.shared.connectionState != .disconnected {
+            GalleryStore.shared.disconnect()
+        }
+
+        wifiWorkflowTask?.cancel()
+        wifiWorkflowGen &+= 1
+        let gen = wifiWorkflowGen
+        wifiJoinPhase = .requestingCamera(bandGHz: targetBand)
+        wifiWorkflowTask = Task { [weak self] in
+            await self?.runEnableCameraWifiFlow(band: targetBand, gen: gen, lang: lang)
         }
     }
 
     /// Disconnect gallery, power off camera Wi-Fi/AP over BLE to save battery, and drop temporary iOS hotspot config.
+    @MainActor
     func stopCameraWifiOverBLE() {
-        DispatchQueue.main.async {
-            self.wifiWorkflowTask?.cancel()
-            self.wifiWorkflowGen &+= 1
-            let gen = self.wifiWorkflowGen
-            let apSSID = (self.cameraWifiStatus?.state == .apReady) ? self.cameraWifiStatus?.ssid : nil
-            let ssidToForget = self.lastJoinedHotspotSSID ?? apSSID
-            self.wifiJoinPhase = .stopping
+        wifiWorkflowTask?.cancel()
+        wifiWorkflowGen &+= 1
+        let gen = wifiWorkflowGen
+        let apSSID = (cameraWifiStatus?.state == .apReady) ? cameraWifiStatus?.ssid : nil
+        let ssidToForget = lastJoinedHotspotSSID ?? apSSID
+        wifiJoinPhase = .stopping
 
-            if GalleryStore.shared.connectionState != .disconnected {
-                GalleryStore.shared.disconnect()
+        if GalleryStore.shared.connectionState != .disconnected {
+            GalleryStore.shared.disconnect()
+        }
+        if let st = cameraWifiStatus, !st.psk.isEmpty {
+            cameraWifiStatus = st.withRedactedPSK
+        }
+
+        wifiWorkflowTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.sendAndWaitForWifiStatus(
+                op: .stopWifi,
+                flags: [.stopGallery],
+                timeoutSeconds: 6.0,
+                pollDelays: [2.0, 4.0]
+            ) { st, seq in
+                st.lastSeq == seq && (st.state == .off || st.state == .error)
             }
-
-            self.wifiWorkflowTask = Task { [weak self] in
-                guard let self else { return }
-                _ = await self.sendAndWaitForWifiStatus(
-                    op: .stopWifi,
-                    flags: [.stopGallery],
-                    timeoutSeconds: 6.0,
-                    pollDelays: [2.0, 4.0]
-                ) { st, seq in
-                    st.lastSeq == seq && (st.state == .off || st.state == .error)
-                }
-                if let ssid = ssidToForget, !ssid.isEmpty {
-                    NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-                    self.appendLog("Removed temporary hotspot config for \(ssid)")
-                }
-                await MainActor.run {
-                    guard self.wifiWorkflowGen == gen else { return }
-                    self.lastJoinedHotspotSSID = nil
-                    self.wifiJoinPhase = .idle
-                }
+            if let ssid = ssidToForget, !ssid.isEmpty {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                self.appendLog("Removed temporary hotspot config for \(ssid)")
+            }
+            await MainActor.run {
+                guard self.wifiWorkflowGen == gen else { return }
+                self.lastJoinedHotspotSSID = nil
+                self.wifiJoinPhase = .idle
             }
         }
     }
 
-    private func runEnableCameraWifiFlow(
-        band: Int,
-        autoConnectGallery: Bool,
-        gen: UInt64,
-        lang: AppLanguage
-    ) async {
+    private func runEnableCameraWifiFlow(band: Int, gen: UInt64, lang: AppLanguage) async {
         let preferFast = await MainActor.run { GalleryStore.shared.preferHighSpeed }
         let op: GeotagProtocol.WifiControlOp = (band == 2) ? .startAP2G : .startAP5G
         let flags: GeotagProtocol.WifiControlCmdFlags = preferFast ? [.highSpeed] : []
@@ -686,8 +684,8 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         let result = await sendAndWaitForWifiStatus(
             op: op,
             flags: flags,
-            timeoutSeconds: 18.0,
-            pollDelays: [3.0, 7.0, 12.0]
+            timeoutSeconds: 25.0,
+            pollDelays: [4.0, 9.0, 15.0, 20.0]
         ) { st, seq in
             st.lastSeq == seq && (st.state == .apReady || st.state == .staReady || st.state == .error)
         }
@@ -713,18 +711,12 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             }
             return
         case .received(let st):
-            await continueEnableCameraWifiFlow(
-                status: st,
-                autoConnectGallery: autoConnectGallery,
-                gen: gen,
-                lang: lang
-            )
+            await continueEnableCameraWifiFlow(status: st, gen: gen, lang: lang)
         }
     }
 
     private func continueEnableCameraWifiFlow(
         status st: GeotagProtocol.CameraWifiStatus,
-        autoConnectGallery: Bool,
         gen: UInt64,
         lang: AppLanguage
     ) async {
@@ -732,9 +724,15 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             let reason: String
             switch st.errCode {
             case .noNet:
-                reason = lang.t("Camera Wi-Fi service unavailable (missing s5netd).", "相机端无线网络服务不可用（缺少 s5netd）。")
+                reason = lang.t(
+                    "Camera Wi-Fi service unavailable (missing s5netd).",
+                    "相机端无线网络服务不可用（缺少 s5netd）。"
+                )
             case .busy:
-                reason = lang.t("Camera Wi-Fi is busy, please retry in a moment.", "相机 Wi-Fi 正忙，请稍后重试。")
+                reason = lang.t(
+                    "Camera Wi-Fi is busy. Disable stock camera Wi-Fi/Bluetooth first.",
+                    "相机 Wi-Fi 正被占用，请先关闭相机原厂 Wi-Fi/蓝牙。"
+                )
             default:
                 reason = lang.t("Camera failed to start Wi-Fi hotspot.", "相机开启 Wi-Fi 热点失败。")
             }
@@ -756,6 +754,17 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                     ))
                 }
                 return
+            }
+
+            // Ensure any stale TCP socket from an earlier AP/band is closed before re-joining.
+            let prevSSID = await MainActor.run { () -> String? in
+                if GalleryStore.shared.connectionState != .disconnected {
+                    GalleryStore.shared.disconnect()
+                }
+                return self.lastJoinedHotspotSSID
+            }
+            if let prevSSID, !prevSSID.isEmpty, prevSSID != st.ssid {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: prevSSID)
             }
 
             await MainActor.run {
@@ -783,73 +792,87 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             }
         }
 
-        // Step 3: Auto-connect GalleryStore if requested and galios.s5p is active.
+        // Step 3: Auto-connect GalleryStore if galios.s5p is loaded on camera.
         let host = st.ipAddress.isEmpty ? GalleryProtocol.defaultAPHost : st.ipAddress
         let port = st.tcpPort != 0 ? st.tcpPort : GalleryProtocol.defaultTCPPort
 
-        if autoConnectGallery && st.flags.contains(.galiosLoaded) {
+        guard st.flags.contains(.galiosLoaded) else {
             await MainActor.run {
                 guard self.wifiWorkflowGen == gen else { return }
-                self.wifiJoinPhase = .connectingGallery(host: host)
-            }
-
-            // Give iOS Wi-Fi interface route ~0.8s to finish DHCP/route assignment after AP join.
-            if st.state == .apReady {
-                try? await Task.sleep(nanoseconds: 800_000_000)
-            }
-            guard !Task.isCancelled else { return }
-
-            var connected = false
-            for attempt in 1...3 {
-                if Task.isCancelled { return }
-                let ok = await MainActor.run { () -> Bool in
-                    GalleryStore.shared.connectionState.isConnected
-                }
-                if ok {
-                    connected = true
-                    break
-                }
-                let joined = await GalleryStore.shared.connectAndWait(to: host, port: port)
-                if joined {
-                    connected = true
-                    break
-                }
-                if attempt < 3 {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard self.wifiWorkflowGen == gen else { return }
-                if connected {
-                    self.wifiJoinPhase = .connected(ssid: st.ssid)
-                } else {
-                    self.wifiJoinPhase = .failed(lang.t(
-                        "Joined \(st.ssid.isEmpty ? host : st.ssid), but album connection failed. Tap Connect to retry.",
-                        "已连上相机 Wi-Fi，但相册服务连接失败，请点击重试连接。"
-                    ))
-                }
-            }
-            if connected {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                await MainActor.run {
-                    guard self.wifiWorkflowGen == gen else { return }
-                    if case .connected = self.wifiJoinPhase {
-                        self.wifiJoinPhase = .idle
-                    }
-                }
-            }
-        } else {
-            await MainActor.run {
-                guard self.wifiWorkflowGen == gen else { return }
-                if autoConnectGallery && !st.flags.contains(.galiosLoaded) {
+                if st.state == .apReady {
                     self.wifiJoinPhase = .failed(lang.t(
                         "Joined \(st.ssid), but Wireless Album plugin (galios.s5p) is not loaded on camera.",
                         "已连上相机 Wi-Fi (\(st.ssid))，但相机未加载无线相册插件 (galios.s5p)。"
                     ))
                 } else {
-                    self.wifiJoinPhase = .connected(ssid: st.ssid)
+                    self.wifiJoinPhase = .failed(lang.t(
+                        "Camera is on LAN Wi-Fi (\(host)), but Wireless Album plugin (galios.s5p) is not loaded.",
+                        "相机已连接局域网 Wi-Fi (\(host))，但未加载无线相册插件 (galios.s5p)。"
+                    ))
+                }
+            }
+            return
+        }
+
+        await MainActor.run {
+            guard self.wifiWorkflowGen == gen else { return }
+            self.wifiJoinPhase = .connectingGallery(host: host)
+        }
+
+        // Give iOS Wi-Fi interface route ~0.8s to finish DHCP/route assignment after AP join.
+        if st.state == .apReady {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+        }
+        guard !Task.isCancelled else { return }
+
+        var connected = false
+        for attempt in 1...3 {
+            if Task.isCancelled { return }
+            // In STA_READY, reuse an already-live connection to the exact same host.
+            if st.state == .staReady {
+                let alreadySameHost = await MainActor.run { () -> Bool in
+                    if case .connected(let curHost, _, _, _) = GalleryStore.shared.connectionState {
+                        return curHost == host
+                    }
+                    return false
+                }
+                if alreadySameHost {
+                    connected = true
+                    break
+                }
+            }
+            if await GalleryStore.shared.connectAndWait(to: host, port: port) {
+                connected = true
+                break
+            }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        await MainActor.run {
+            guard self.wifiWorkflowGen == gen else { return }
+            if connected {
+                self.wifiJoinPhase = .connected(ssid: st.ssid)
+            } else if st.state == .apReady {
+                self.wifiJoinPhase = .failed(lang.t(
+                    "Joined \(st.ssid), but album connection failed. Tap Connect to retry.",
+                    "已连上相机热点 \(st.ssid)，但相册服务连接失败，请点击重试连接。"
+                ))
+            } else {
+                self.wifiJoinPhase = .failed(lang.t(
+                    "Camera is on LAN Wi-Fi (\(host)), but album connection failed. Ensure iPhone is on the same Wi-Fi.",
+                    "相机已连接局域网 Wi-Fi（\(host)），但相册连接失败，请确认手机与相机在同一 Wi-Fi 下。"
+                ))
+            }
+        }
+        if connected {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await MainActor.run {
+                guard self.wifiWorkflowGen == gen else { return }
+                if case .connected = self.wifiJoinPhase {
+                    self.wifiJoinPhase = .idle
                 }
             }
         }
@@ -874,7 +897,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 bleQueue.async { [weak self] in
-                    guard let self, let p = self.activePeripheral, p.state == .connected, let ch = self.wifiCtrlChar else {
+                    guard let self else {
                         cont.resume(returning: .sendFailed)
                         return
                     }
@@ -882,10 +905,6 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                         cont.resume(returning: .timedOut)
                         return
                     }
-
-                    self.wifiCmdSeq &+= 1
-                    if self.wifiCmdSeq == 0 { self.wifiCmdSeq = 1 }
-                    let seq = self.wifiCmdSeq
 
                     var timeoutWork: DispatchWorkItem?
                     var pollWorks: [DispatchWorkItem] = []
@@ -902,14 +921,20 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                         }
                     }
 
-                    // Register waiter BEFORE writing BLE command (zero race gap!)
-                    self.wifiWaiters[waiterID] = (predicate: { predicate($0, seq) }, resume: finish)
+                    // Peek next seq before write so waiter can be registered BEFORE writeValue (zero race gap!)
+                    guard self.activePeripheral?.state == .connected, self.wifiCtrlChar != nil else {
+                        cont.resume(returning: .sendFailed)
+                        return
+                    }
+                    var nextSeq = self.wifiCmdSeq &+ 1
+                    if nextSeq == 0 { nextSeq = 1 }
+                    self.wifiWaiters[waiterID] = (predicate: { predicate($0, nextSeq) }, resume: finish)
 
-                    let pkt = GeotagProtocol.encodeWifiCommand(op: op, flags: flags, seq: seq)
-                    let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
-                        ? .withResponse : .withoutResponse
-                    p.writeValue(pkt, for: ch, type: writeType)
-                    self.appendLog("TX WIFI_CTRL op=\(op.rawValue) flags=0x\(String(format: "%02X", flags.rawValue)) seq=\(seq)")
+                    guard self.writeWifiCommandLocked(op: op, flags: flags) != nil else {
+                        self.wifiWaiters.removeValue(forKey: waiterID)
+                        cont.resume(returning: .sendFailed)
+                        return
+                    }
 
                     for d in pollDelays {
                         let pw = DispatchWorkItem { [weak self] in
@@ -1014,6 +1039,13 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         lines.append("Last Status RX: \(lastStatusRxAt.map { df.string(from: $0) } ?? "Never") cmd=\(lastStatusCmd)")
         if let st = cameraStatus {
             lines.append("CamStatus: v\(st.protoVersion) flags=0x\(String(format: "%02X", st.flags.rawValue)) age=\(st.fixAgeSeconds.map { "\($0)s" } ?? "nil") gpsRx=\(st.gpsRxCount) clkRx=\(st.clkSyncCount)")
+        }
+        if cameraSupportsWifiControl {
+            if let ws = cameraWifiStatus {
+                lines.append("WifiCtrl: st=\(ws.state.rawValue) band=\(ws.bandGHz)G ch=\(ws.channel) ip=\(ws.ipAddress.isEmpty ? "-" : ws.ipAddress):\(ws.tcpPort) ssid=\(ws.ssid.isEmpty ? "-" : ws.ssid) fl=0x\(String(format: "%02X", ws.flags.rawValue)) err=\(ws.errCode.rawValue) seq=\(ws.lastSeq) lastAP=\(lastJoinedHotspotSSID ?? "-")")
+            } else {
+                lines.append("WifiCtrl: supported (no status yet) lastAP=\(lastJoinedHotspotSSID ?? "-")")
+            }
         }
         lines.append("--- Logs (\(logs.count)) ---")
         for e in logs {

@@ -192,6 +192,18 @@ final class GeotagProtocolTests: XCTestCase {
         XCTAssertEqual(st.ssid, "Luminol-S5-1A2B")
         XCTAssertEqual(st.psk, "ABCDEFGHJK")
         XCTAssertFalse(st.isTruncated)
+
+        // Verify withRedactedPSK scrubs PSK while preserving SSID and state
+        let redacted = st.withRedactedPSK
+        XCTAssertEqual(redacted.ssid, "Luminol-S5-1A2B")
+        XCTAssertEqual(redacted.psk, "")
+        XCTAssertEqual(redacted.state, .apReady)
+
+        // Verify non-zero startIndex Data slice decoding
+        var prefixed = Data([0xFF, 0xEE, 0xDD])
+        prefixed.append(raw)
+        let sliced = try XCTUnwrap(GeotagProtocol.decodeWifiStatus(prefixed.dropFirst(3)))
+        XCTAssertEqual(sliced, st)
     }
 
     func testDecodeWifiStatusTruncatedMTUAndInvalidProto() throws {

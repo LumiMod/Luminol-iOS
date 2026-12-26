@@ -36,7 +36,6 @@ private struct SyncTabView: View {
     @State private var showScanner = false
     @State private var copiedBanner = false
     @State private var copyResetWork: DispatchWorkItem?
-    @State private var copiedPSK = false
 
     private var lang: AppLanguage { manager.appLanguage }
 
@@ -201,98 +200,12 @@ private struct SyncTabView: View {
                 .disabled(manager.wifiJoinPhase.isBusy)
             }
 
-            if manager.wifiJoinPhase.isBusy {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(manager.wifiJoinPhase.label(in: lang))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if manager.wifiJoinPhase != .stopping {
-                        Button(lang.t("Cancel", "取消")) {
-                            manager.cancelWifiJoinFlow()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            } else {
-                Button {
-                    manager.enableCameraWifiAndConnect(band: 5, autoConnectGallery: true)
-                } label: {
-                    Label(
-                        galleryStore.connectionState.isConnected
-                            ? lang.t("Camera 5 GHz Wi-Fi Connected", "已连接相机 5G Wi-Fi 相册")
-                            : lang.t("Turn On 5 GHz Wi-Fi & Connect Album", "开启相机 5G Wi-Fi 并连接相册"),
-                        systemImage: galleryStore.connectionState.isConnected ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill"
-                    )
-                }
-                .tint(galleryStore.connectionState.isConnected ? .green : .accentColor)
-                .disabled(galleryStore.connectionState.isConnected)
-
-                Button {
-                    manager.enableCameraWifiAndConnect(band: 2, autoConnectGallery: true)
-                } label: {
-                    Label(
-                        lang.t("Use 2.4 GHz Wi-Fi Hotspot", "改用 2.4 GHz Wi-Fi 热点连接"),
-                        systemImage: "wifi"
-                    )
-                }
-
-                if isWifiActive || galleryStore.connectionState.isConnected {
-                    Button(role: .destructive) {
-                        manager.stopCameraWifiOverBLE()
-                    } label: {
-                        Label(
-                            lang.t("Turn Off Camera Wi-Fi (Save Power)", "关闭相机 Wi-Fi（省电）"),
-                            systemImage: "wifi.slash"
-                        )
-                    }
-                }
-            }
-
-            if case .connected(let ssid) = manager.wifiJoinPhase {
-                Label(
-                    ssid.isEmpty
-                        ? lang.t("Connected to camera Wi-Fi", "已连接相机 Wi-Fi")
-                        : lang.t("Connected to \(ssid)", "已自动连接 \(ssid)"),
-                    systemImage: "checkmark.circle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.green)
-            } else if case .failed(let err) = manager.wifiJoinPhase {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(err, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    if let st, st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("SSID: \(st.ssid)")
-                                    .font(.system(.caption2, design: .monospaced))
-                                Text("PSK: \(st.psk)")
-                                    .font(.system(.caption2, design: .monospaced))
-                            }
-                            Spacer()
-                            Button(copiedPSK ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码")) {
-                                UIPasteboard.general.string = st.psk
-                                copiedPSK = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedPSK = false }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            Button(lang.t("Settings", "设置")) {
-                                if let url = URL(string: UIApplication.openSettingsURLString) {
-                                    UIApplication.shared.open(url)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
+            CameraWifiControlRows(
+                bleManager: manager,
+                galleryStore: galleryStore,
+                lang: lang,
+                showConnectedBanner: true
+            )
         } header: {
             Text(lang.t("Camera Wi-Fi Remote", "相机 Wi-Fi 遥控"))
         } footer: {

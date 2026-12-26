@@ -433,10 +433,8 @@ final class GalleryStore: ObservableObject {
 
         do {
             let info = try await client.connect(host: trimmed, port: port, preferHighSpeed: preferHighSpeed)
-            guard connectGeneration == gen else {
-                await client.disconnect()
-                return false
-            }
+            // Serial ioQueue guarantees any newer connect/disconnect already owns or closed `client`.
+            guard connectGeneration == gen else { return false }
             cameraSupportsDelete = info.supportsDelete
             cameraSupportsLiveSync = info.supportsLiveSync
             lastSeenChangeSeq = nil
@@ -447,8 +445,13 @@ final class GalleryStore: ObservableObject {
                 budp: info.supportsBUDP,
                 highSpeed: info.isHighSpeed
             )
-            await reloadCatalog(forceRescan: false, isUserRefresh: false)
-            startLiveSyncLoop()
+            BLEGeotagManager.shared.handleGalleryConnected()
+            Task { [weak self] in
+                guard let self, self.connectGeneration == gen else { return }
+                await self.reloadCatalog(forceRescan: false, isUserRefresh: false)
+                guard self.connectGeneration == gen else { return }
+                self.startLiveSyncLoop()
+            }
             return true
         } catch {
             guard connectGeneration == gen else { return false }
