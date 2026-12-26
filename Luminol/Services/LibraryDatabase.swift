@@ -607,10 +607,19 @@ final class LibraryDatabase: @unchecked Sendable {
         queue.sync {
             guard exec("BEGIN IMMEDIATE;") else { return false }
             var currentlyFav = false
-            withStmt("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_hash = ? LIMIT 1;") { stmt in
+            var selectOK = true
+            if !withStmt("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_hash = ? LIMIT 1;", { stmt in
                 bindText(stmt, 1, PhotoCollection.favoritesID)
                 bindText(stmt, 2, assetHash)
-                currentlyFav = (sqlite3_step(stmt) == SQLITE_ROW)
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    currentlyFav = true
+                } else if rc != SQLITE_DONE {
+                    selectOK = false
+                }
+            }) || !selectOK {
+                exec("ROLLBACK;")
+                return false
             }
             let now = Date().timeIntervalSince1970
             var ok = true

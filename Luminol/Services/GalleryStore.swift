@@ -565,7 +565,7 @@ final class GalleryStore: ObservableObject {
             for it in fetched {
                 scannedSlots.insert(it.slotIndex)
             }
-            // P2-10: Also include known mounted slots from HelloResponse (handles freshly emptied SD2 alongside populated SD1)
+            // P2-10: In galios.c:1132-1133, GAL_CAP_SD1/SD2 are set strictly when live_count > 0 (not static flags).
             if let hello = client.helloInfo {
                 if (hello.capabilities & GalleryProtocol.Capabilities.sd1.rawValue) != 0 {
                     scannedSlots.insert(0)
@@ -1212,6 +1212,41 @@ final class GalleryStore: ObservableObject {
         reloadLibraryFromDB()
     }
 
+    private func reconcileStaleBackgroundCopy(
+        hash: String,
+        destURL: URL,
+        gen: UInt64,
+        allowRequeue: Bool
+    ) {
+        let isOwner = (self.backgroundCopyGen == gen)
+        let curAsset = db.asset(for: hash)
+        let orphanedDownloading = (self.activeBackgroundCopyHash != hash && curAsset?.vaultCopyState == .downloading)
+        // P2-1: Never delete destURL, overwrite DB, or mutate queue if a newer generation owns this asset or it already reached `.ready`.
+        guard isOwner || orphanedDownloading else { return }
+
+        if curAsset?.vaultCopyState != .ready {
+            try? FileManager.default.removeItem(at: destURL)
+        }
+        let stillEligible = curAsset.map { !$0.isLocallyAvailable && ($0.isFavorited || $0.collectionCount > 0) } ?? false
+        let nextState: LocalCopyState
+        if allowRequeue && stillEligible {
+            nextState = .queued
+        } else if !allowRequeue && stillEligible {
+            nextState = .failed
+        } else {
+            nextState = .none
+        }
+        db.updateVaultCopyState(assetHash: hash, state: nextState)
+        if isOwner && nextState == .queued && !backgroundCopyQueue.contains(hash) {
+            backgroundCopyQueue.insert(hash, at: 0)
+        }
+        if isOwner {
+            activeBackgroundCopyHash = nil
+            backgroundCopyProgress = 0
+        }
+        reloadLibraryFromDB()
+    }
+
     private func pumpBackgroundCopyQueue() {
         guard client.isConnected, backgroundCopyTask == nil else { return }
         backgroundCopyGen &+= 1
@@ -1304,10 +1339,7 @@ final class GalleryStore: ObservableObject {
                         }
                     )
                     guard self.backgroundCopyGen == gen, !Task.isCancelled else {
-                        try? FileManager.default.removeItem(at: dest.url)
-                        db.updateVaultCopyState(assetHash: hash, state: .queued)
-                        if !backgroundCopyQueue.contains(hash) { backgroundCopyQueue.insert(hash, at: 0) }
-                        reloadLibraryFromDB()
+                        reconcileStaleBackgroundCopy(hash: hash, destURL: dest.url, gen: gen, allowRequeue: true)
                         return
                     }
                     if speed > 0 { lastSpeedMBps = speed }
@@ -1349,11 +1381,8 @@ final class GalleryStore: ObservableObject {
                         return (sha, thumbOut)
                     }.value
                     guard self.backgroundCopyGen == gen, !Task.isCancelled else {
-                        // Do not overwrite DB after disconnect/cancel/delete!
-                        try? FileManager.default.removeItem(at: dest.url)
-                        db.updateVaultCopyState(assetHash: hash, state: .queued)
-                        if !backgroundCopyQueue.contains(hash) { backgroundCopyQueue.insert(hash, at: 0) }
-                        reloadLibraryFromDB()
+                        // Do not overwrite DB or delete destURL if a newer generation took over!
+                        reconcileStaleBackgroundCopy(hash: hash, destURL: dest.url, gen: gen, allowRequeue: true)
                         return
                     }
                     if let gridThumb {
@@ -1372,7 +1401,6 @@ final class GalleryStore: ObservableObject {
                     reloadLibraryFromDB()
                     refreshCacheSize()
                 } catch {
-                    try? FileManager.default.removeItem(at: dest.url)
                     // P1-6: Re-queue on cancellation OR transient connection/timeout failures
                     let shouldRequeue: Bool
                     switch error {
@@ -1386,15 +1414,7 @@ final class GalleryStore: ObservableObject {
                         shouldRequeue = false
                     }
 
-                    db.updateVaultCopyState(assetHash: hash, state: shouldRequeue ? .queued : .failed)
-                    if shouldRequeue && !backgroundCopyQueue.contains(hash) {
-                        backgroundCopyQueue.insert(hash, at: 0)
-                    }
-                    if self.backgroundCopyGen == gen {
-                        activeBackgroundCopyHash = nil
-                        backgroundCopyProgress = 0
-                    }
-                    reloadLibraryFromDB()
+                    reconcileStaleBackgroundCopy(hash: hash, destURL: dest.url, gen: gen, allowRequeue: shouldRequeue)
                     if shouldRequeue && self.backgroundCopyGen == gen && !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                     }
@@ -1414,6 +1434,10 @@ final class GalleryStore: ObservableObject {
         let canProceedOffline = toDownload.allSatisfy { $0.vaultCopyState == .ready && $0.vaultRelPath != nil }
         guard client.isConnected || canProceedOffline else {
             showBanner(lang.t("Connect camera to download originals", "请先连接相机以下载原图"))
+            return
+        }
+        if isPreparingShareFile {
+            showBanner(lang.t("Wait for share preparation to finish", "请等待当前分享文件准备完成"))
             return
         }
 
