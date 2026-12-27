@@ -292,7 +292,7 @@ struct GalleryTabView: View {
 
     private var statusAndModeHeader: some View {
         VStack(spacing: 8) {
-            // Compact Online / Offline Status Strip
+            // Compact Online / Offline Status Strip + Inline Camera 5G Hotspot Switch
             if case .connected(let host, let model, _, let highSpeed) = store.connectionState {
                 HStack(spacing: 8) {
                     Circle()
@@ -336,64 +336,20 @@ struct GalleryTabView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
-            } else {
+            } else if let found = store.discoveredCameras.first, !bleManager.wifiJoinPhase.isBusy {
                 Button {
-                    let isJoinFailed: Bool
-                    if case .failed = bleManager.wifiJoinPhase { isJoinFailed = true } else { isJoinFailed = false }
-                    if bleManager.phase.isConnected &&
-                        store.discoveredCameras.isEmpty && !bleManager.wifiJoinPhase.isBusy && !isJoinFailed {
-                        bleManager.enableCameraWifiAndConnect(band: 5)
-                    } else {
-                        showConnectSheet = true
-                    }
+                    store.connect(to: found.host, port: found.tcpPort)
                 } label: {
                     HStack(spacing: 8) {
-                        if bleManager.wifiJoinPhase.isBusy {
-                            ProgressView().scaleEffect(0.7)
-                            Text(bleManager.wifiJoinPhase.label(in: lang))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                        } else if case .failed = bleManager.wifiJoinPhase {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.orange)
-                            Text(lang.t(
-                                "Auto-join failed · Tap to view Wi-Fi password or retry",
-                                "自动连接失败 · 点击查看热点密码或重试"
-                            ))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                        } else if let found = store.discoveredCameras.first {
-                            Image(systemName: "camera.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.green)
-                            Text(lang.t(
-                                "\(found.name) nearby · Tap to connect",
-                                "发现 \(found.name) · 点击连接"
-                            ))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                        } else if bleManager.phase.isConnected {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                            Text(lang.t(
-                                "Bluetooth ready · Tap to turn on 5 GHz Wi-Fi",
-                                "蓝牙已连接 · 点此一键开启相机 5G Wi-Fi"
-                            ))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                        } else {
-                            Image(systemName: "wifi.slash")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.secondary)
-                            Text(lang.t(
-                                "Camera offline · Viewing local library · Tap to connect",
-                                "相机未连接 · 正在浏览本地相册 · 点击连接"
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
+                        Image(systemName: "camera.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.green)
+                        Text(lang.t(
+                            "\(found.name) nearby · Tap to connect",
+                            "发现 \(found.name) · 点击连接"
+                        ))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
@@ -405,6 +361,14 @@ struct GalleryTabView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            // Dedicated Camera 5G Hotspot Switch Bar directly on the Gallery page
+            GalleryHotspotSwitchBar(
+                bleManager: bleManager,
+                galleryStore: store,
+                lang: lang,
+                onTapManualConnect: { showConnectSheet = true }
+            )
 
             // Primary 3-Mode Switcher: All / Downloaded / Collections
             Picker("Mode", selection: $store.viewMode) {
@@ -739,7 +703,7 @@ private struct ConnectCameraListView: View {
                 .padding(.vertical, 4)
             }
 
-            Section(lang.t("Bluetooth One-Tap Connect", "蓝牙一键开启并连接")) {
+            Section(lang.t("Camera 5 GHz Hotspot", "相机 5G 热点")) {
                 if !bleManager.phase.isConnected {
                     HStack(spacing: 10) {
                         Image(systemName: "antenna.radiowaves.left.and.right")
@@ -748,8 +712,8 @@ private struct ConnectCameraListView: View {
                             Text(lang.t("Bluetooth Not Connected", "蓝牙未连接相机"))
                                 .font(.subheadline.weight(.medium))
                             Text(lang.t(
-                                "Connect your camera in the Sync tab to wake 5 GHz Wi-Fi remotely.",
-                                "在「同步」页连上相机蓝牙后，即可在此一键开启 5G 热点并自动连接。"
+                                "Connect your camera in the Sync tab to switch on its 5 GHz hotspot here.",
+                                "在「同步」页连上相机蓝牙后，即可在此直接开关相机 5G 热点并自动连接。"
                             ))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -768,8 +732,7 @@ private struct ConnectCameraListView: View {
                 CameraWifiControlRows(
                     bleManager: bleManager,
                     galleryStore: store,
-                    lang: lang,
-                    showConnectedBanner: false
+                    lang: lang
                 )
             }
 
@@ -895,26 +858,192 @@ private struct ConnectCameraListView: View {
     }
 }
 
-/// Shared BLE Wi-Fi remote control rows used by both SyncTabView and ConnectCameraListView
-/// (single source of truth for 5G/2.4G buttons, busy cancel row, stop action & AP PSK fallback).
+private func isCameraHotspotOn(_ bleManager: BLEGeotagManager) -> Bool {
+    switch bleManager.wifiJoinPhase {
+    case .requestingCamera, .joiningHotspot, .connectingGallery, .connected:
+        return true
+    case .idle, .stopping, .failed:
+        let st = bleManager.cameraWifiStatus?.state
+        return st == .apReady || st == .starting
+    }
+}
+
+/// Shared failure banner + two-line SSID/PSK copy & Settings fallback (never truncates password).
+private struct WifiHotspotFallbackView: View {
+    let message: String
+    let status: GeotagProtocol.CameraWifiStatus?
+    let lang: AppLanguage
+    let onRetry: (() -> Void)?
+
+    @State private var copiedPSK = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Spacer(minLength: 4)
+                if let onRetry {
+                    Button(lang.t("Retry", "重试"), action: onRetry)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+            }
+            if let st = status, st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("SSID: \(st.ssid)")
+                            .font(.system(.caption2, design: .monospaced))
+                        Text("PSK: \(st.psk)")
+                            .font(.system(.caption2, design: .monospaced))
+                    }
+                    Spacer()
+                    Button(copiedPSK ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码")) {
+                        UIPasteboard.general.string = st.psk
+                        copiedPSK = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedPSK = false }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button(lang.t("Settings", "设置")) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+    }
+}
+
+/// Compact inline Camera 5G Hotspot switch bar pinned at the top of GalleryTabView.
+private struct GalleryHotspotSwitchBar: View {
+    @ObservedObject var bleManager: BLEGeotagManager
+    @ObservedObject var galleryStore: GalleryStore
+    let lang: AppLanguage
+    let onTapManualConnect: () -> Void
+
+    private var status: GeotagProtocol.CameraWifiStatus? { bleManager.cameraWifiStatus }
+    private var isAPOn: Bool { isCameraHotspotOn(bleManager) }
+    private var isActive2G: Bool { status?.state == .apReady && status?.bandGHz == 2 }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if bleManager.phase.isConnected {
+                HStack(spacing: 10) {
+                    Image(systemName: isAPOn ? "personalhotspot" : "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isAPOn ? Color.green : Color.accentColor)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(isActive2G
+                             ? lang.t("Camera 2.4 GHz Hotspot", "相机 2.4G 热点")
+                             : lang.t("Camera 5 GHz Hotspot", "相机 5G 热点"))
+                            .font(.subheadline.weight(.medium))
+                        if bleManager.wifiJoinPhase.isBusy {
+                            Text(bleManager.wifiJoinPhase.label(in: lang))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let st = status, st.state == .apReady, !st.ssid.isEmpty {
+                            let bandLabel = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
+                            Text("\(st.ssid) · \(bandLabel)")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(lang.t("Turn on to auto-join camera Wi-Fi", "开启后自动唤醒并连接相机热点"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer()
+
+                    if bleManager.wifiJoinPhase.isBusy {
+                        ProgressView().scaleEffect(0.8)
+                        if bleManager.wifiJoinPhase != .stopping {
+                            Button(lang.t("Cancel", "取消")) {
+                                bleManager.cancelWifiJoinFlow()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    } else {
+                        Toggle("", isOn: Binding(
+                            get: { isAPOn },
+                            set: { on in
+                                if on {
+                                    bleManager.enableCameraWifiAndConnect(band: 5)
+                                } else {
+                                    bleManager.stopCameraWifiOverBLE()
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(.green)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(UIColor.secondarySystemGroupedBackground))
+
+                if case .failed(let msg) = bleManager.wifiJoinPhase {
+                    WifiHotspotFallbackView(
+                        message: msg,
+                        status: status,
+                        lang: lang,
+                        onRetry: { bleManager.enableCameraWifiAndConnect(band: 5) }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.10))
+                }
+            } else if !galleryStore.connectionState.isConnected && galleryStore.discoveredCameras.isEmpty {
+                Button(action: onTapManualConnect) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.slash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        Text(lang.t(
+                            "Camera offline · Viewing local library · Tap to connect",
+                            "相机未连接 · 正在浏览本地相册 · 点击连接"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// BLE Camera 5G Hotspot toggle & fallback controls shown in ConnectCameraListView.
 struct CameraWifiControlRows: View {
     @ObservedObject var bleManager: BLEGeotagManager
     @ObservedObject var galleryStore: GalleryStore
     let lang: AppLanguage
-    let showConnectedBanner: Bool
-
-    @State private var copiedPSK = false
 
     private var status: GeotagProtocol.CameraWifiStatus? { bleManager.cameraWifiStatus }
-    private var isWifiActive: Bool {
-        guard let st = status else { return false }
-        return st.state == .apReady || st.state == .staReady || st.state == .starting
-    }
-    private var isConnectedOn5G: Bool {
-        galleryStore.connectionState.isConnected && status?.state == .apReady && status?.bandGHz == 5
-    }
+    private var isAPOn: Bool { isCameraHotspotOn(bleManager) }
+    private var isActive2G: Bool { status?.state == .apReady && status?.bandGHz == 2 }
     private var isConnectedOn2G: Bool {
-        galleryStore.connectionState.isConnected && status?.state == .apReady && status?.bandGHz == 2
+        galleryStore.connectionState.isConnected && isActive2G
     }
 
     var body: some View {
@@ -934,88 +1063,60 @@ struct CameraWifiControlRows: View {
                 }
             }
         } else {
-            Button {
-                bleManager.enableCameraWifiAndConnect(band: 5)
-            } label: {
-                Label(
-                    isConnectedOn5G
-                        ? lang.t("Camera 5 GHz Wi-Fi Connected", "已连接相机 5G Wi-Fi 相册")
-                        : lang.t("Turn On 5 GHz Wi-Fi & Connect Album", "开启相机 5G Wi-Fi 并连接相册"),
-                    systemImage: isConnectedOn5G ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill"
-                )
-                .font(.body.weight(isConnectedOn5G ? .regular : .semibold))
+            Toggle(isOn: Binding(
+                get: { isAPOn },
+                set: { on in
+                    if on {
+                        bleManager.enableCameraWifiAndConnect(band: 5)
+                    } else {
+                        bleManager.stopCameraWifiOverBLE()
+                    }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isActive2G
+                         ? lang.t("Camera 2.4 GHz Hotspot", "相机 2.4G 热点已开启")
+                         : lang.t("Camera 5 GHz Hotspot", "开启相机 5G 热点并连接"))
+                        .font(.body.weight(.semibold))
+                    if let st = status, st.state == .apReady, !st.ssid.isEmpty {
+                        let bandLabel = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
+                        Text("\(st.ssid) · \(bandLabel) · \(st.ipAddress.isEmpty ? GalleryProtocol.defaultAPHost : st.ipAddress)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(lang.t(
+                            "Wake camera's 5 GHz Wi-Fi over Bluetooth and auto-join",
+                            "通过蓝牙开启相机自带 5G 热点并自动连入相册"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
             }
-            .tint(isConnectedOn5G ? .green : .accentColor)
-            .disabled(!bleManager.phase.isConnected || isConnectedOn5G)
+            .tint(.green)
+            .disabled(!bleManager.phase.isConnected)
 
             Button {
                 bleManager.enableCameraWifiAndConnect(band: 2)
             } label: {
                 Label(
                     isConnectedOn2G
-                        ? lang.t("Camera 2.4 GHz Wi-Fi Connected", "已连接相机 2.4G Wi-Fi 相册")
-                        : lang.t("Use 2.4 GHz Wi-Fi Hotspot", "改用 2.4 GHz Wi-Fi 热点连接"),
+                        ? lang.t("Camera 2.4 GHz Hotspot Connected", "已连接相机 2.4G 热点")
+                        : lang.t("Use 2.4 GHz Hotspot Instead", "改用相机 2.4 GHz 热点"),
                     systemImage: isConnectedOn2G ? "checkmark.circle.fill" : "wifi"
                 )
             }
             .tint(isConnectedOn2G ? .green : .accentColor)
             .disabled(!bleManager.phase.isConnected || isConnectedOn2G)
-
-            if bleManager.phase.isConnected && (isWifiActive || galleryStore.connectionState.isConnected) {
-                let isSTA = (status?.state == .staReady)
-                Button(role: .destructive) {
-                    bleManager.stopCameraWifiOverBLE()
-                } label: {
-                    Label(
-                        isSTA
-                            ? lang.t("Stop Camera Wireless Album", "停止相机无线相册")
-                            : lang.t("Turn Off Camera Wi-Fi (Save Power)", "关闭相机 Wi-Fi（省电）"),
-                        systemImage: isSTA ? "stop.circle" : "wifi.slash"
-                    )
-                }
-            }
         }
 
-        if showConnectedBanner, case .connected(let ssid) = bleManager.wifiJoinPhase {
-            Label(
-                ssid.isEmpty
-                    ? lang.t("Connected to camera Wi-Fi", "已连接相机 Wi-Fi")
-                    : lang.t("Connected to \(ssid)", "已自动连接 \(ssid)"),
-                systemImage: "checkmark.circle.fill"
+        if case .failed(let msg) = bleManager.wifiJoinPhase {
+            WifiHotspotFallbackView(
+                message: msg,
+                status: status,
+                lang: lang,
+                onRetry: nil
             )
-            .font(.caption)
-            .foregroundStyle(.green)
-        } else if case .failed(let msg) = bleManager.wifiJoinPhase {
-            VStack(alignment: .leading, spacing: 8) {
-                Label(msg, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                if let st = status, st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("SSID: \(st.ssid)")
-                                .font(.system(.caption2, design: .monospaced))
-                            Text("PSK: \(st.psk)")
-                                .font(.system(.caption2, design: .monospaced))
-                        }
-                        Spacer()
-                        Button(copiedPSK ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码")) {
-                            UIPasteboard.general.string = st.psk
-                            copiedPSK = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedPSK = false }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        Button(lang.t("Settings", "设置")) {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-            }
             .padding(.vertical, 2)
         }
     }
