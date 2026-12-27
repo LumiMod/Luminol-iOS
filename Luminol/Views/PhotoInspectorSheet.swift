@@ -3,7 +3,7 @@ import MapKit
 import CoreLocation
 import UIKit
 
-/// Detailed photo EXIF parameters + interactive Apple Maps GPS location inspector.
+/// Detailed photo EXIF parameters + interactive Apple Maps GPS location inspector (iOS 18+).
 struct PhotoInspectorSheet: View {
     let item: CameraPhotoItem
     let asset: LibraryAsset?
@@ -14,39 +14,18 @@ struct PhotoInspectorSheet: View {
     @State private var placeName: String? = nil
     @State private var copiedCoords = false
     @State private var satelliteMap = false
-    @State private var useChinaGCJ02: Bool
-    @State private var userOverrodeDatum = false
-    @State private var isMainlandChinaLocation: Bool
-    @State private var initializedFromCoord: Bool
-    @State private var didRefineGeocode = false
     @State private var geocoder = CLGeocoder()
-
-    init(item: CameraPhotoItem, asset: LibraryAsset? = nil, metadata: PhotoExifMetadata?, lang: AppLanguage) {
-        self.item = item
-        self.asset = asset
-        self.metadata = metadata
-        self.lang = lang
-        let hasCoord = metadata?.coordinate != nil
-        let inCN = metadata?.coordinate.map { GeoCoordinateTransform.isInMainlandChina($0) } ?? false
-        _isMainlandChinaLocation = State(initialValue: inCN)
-        _useChinaGCJ02 = State(initialValue: inCN)
-        _initializedFromCoord = State(initialValue: hasCoord)
-    }
-
-    private func mapDisplayCoordinate(for rawWGS84: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
-        useChinaGCJ02 ? GeoCoordinateTransform.wgs84ToGCJ02(rawWGS84, force: true) : rawWGS84
-    }
-
-    private var geocodeTaskID: String {
-        guard let c = metadata?.coordinate else { return "none" }
-        return String(format: "%.6f,%.6f,%d", c.latitude, c.longitude, useChinaGCJ02 ? 1 : 0)
-    }
 
     private static let dateFmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
     }()
+
+    private var geocodeTaskID: String {
+        guard let c = metadata?.coordinate else { return "none" }
+        return String(format: "%.6f,%.6f", c.latitude, c.longitude)
+    }
 
     var body: some View {
         NavigationStack {
@@ -67,16 +46,7 @@ struct PhotoInspectorSheet: View {
             }
             .task(id: geocodeTaskID) {
                 guard let c = metadata?.coordinate else { return }
-                if !initializedFromCoord {
-                    let inCN = GeoCoordinateTransform.isInMainlandChina(c)
-                    isMainlandChinaLocation = inCN
-                    if !userOverrodeDatum { useChinaGCJ02 = inCN }
-                    initializedFromCoord = true
-                }
-                let display = mapDisplayCoordinate(for: c)
-                // Apple CLGeocoder on iOS in Mainland China queries AutoNavi (GCJ-02),
-                // whereas overseas queries use WGS-84.
-                reverseGeocode(display, rawWGS84: c, allowBoundaryRetry: !userOverrodeDatum)
+                reverseGeocode(GeoCoordinateTransform.wgs84ToGCJ02(c))
             }
             .onDisappear {
                 geocoder.cancelGeocode()
@@ -138,48 +108,33 @@ struct PhotoInspectorSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - GPS Location & Apple Map
+    // MARK: - GPS Location & Native SwiftUI Map
 
     private var locationMapSection: some View {
         Section(lang.t("Location", "拍摄位置")) {
             if let coord = metadata?.coordinate {
-                let displayCoord = mapDisplayCoordinate(for: coord)
-                let inChina = isMainlandChinaLocation
+                let displayCoord = GeoCoordinateTransform.wgs84ToGCJ02(coord)
+                let region = MKCoordinateRegion(
+                    center: displayCoord,
+                    span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
+                )
                 VStack(alignment: .leading, spacing: 10) {
                     ZStack(alignment: .topTrailing) {
-                        InspectorMapView(
-                            coordinate: displayCoord,
-                            title: item.primaryFileName,
-                            isSatellite: satelliteMap
-                        )
+                        Map(initialPosition: .region(region)) {
+                            Marker(item.primaryFileName, coordinate: displayCoord)
+                        }
+                        .mapStyle(satelliteMap ? .hybrid : .standard)
                         .frame(height: 210)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                        HStack(spacing: 6) {
-                            if inChina || userOverrodeDatum {
-                                Button {
-                                    userOverrodeDatum = true
-                                    useChinaGCJ02.toggle()
-                                } label: {
-                                    Text(useChinaGCJ02
-                                         ? lang.t("Map Calibrated", "地图已校准")
-                                         : lang.t("Raw Position", "原始位置"))
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 32)
-                                        .background(.ultraThinMaterial)
-                                        .clipShape(Capsule())
-                                }
-                            }
-                            Button {
-                                satelliteMap.toggle()
-                            } label: {
-                                Image(systemName: satelliteMap ? "map" : "globe.asia.australia.fill")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 32, height: 32)
-                                    .background(.ultraThinMaterial)
-                                    .clipShape(Circle())
-                            }
+                        Button {
+                            satelliteMap.toggle()
+                        } label: {
+                            Image(systemName: satelliteMap ? "map" : "globe.asia.australia.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
                         }
                         .padding(10)
                     }
@@ -428,11 +383,7 @@ struct PhotoInspectorSheet: View {
 
     // MARK: - Geocoding & Apple Maps
 
-    private func reverseGeocode(
-        _ queryCoord: CLLocationCoordinate2D,
-        rawWGS84: CLLocationCoordinate2D,
-        allowBoundaryRetry: Bool
-    ) {
+    private func reverseGeocode(_ queryCoord: CLLocationCoordinate2D) {
         geocoder.cancelGeocode()
         let loc = CLLocation(latitude: queryCoord.latitude, longitude: queryCoord.longitude)
         geocoder.reverseGeocodeLocation(loc) { placemarks, _ in
@@ -440,69 +391,20 @@ struct PhotoInspectorSheet: View {
             let parts = [pm.locality, pm.subLocality, pm.name].compactMap { $0 }
             var unique: [String] = []
             for p in parts where !unique.contains(p) { unique.append(p) }
-            let isoCN = (pm.isoCountryCode?.uppercased() == "CN")
+            guard !unique.isEmpty else { return }
+            let text = unique.joined(separator: " · ")
             DispatchQueue.main.async {
-                if !unique.isEmpty {
-                    self.placeName = unique.joined(separator: " · ")
-                }
-                // Refine China/overseas boundary using Apple's authoritative CLPlacemark country code
-                if pm.isoCountryCode != nil && !self.userOverrodeDatum {
-                    self.isMainlandChinaLocation = isoCN
-                    if self.useChinaGCJ02 != isoCN {
-                        self.useChinaGCJ02 = isoCN
-                        if allowBoundaryRetry && !self.didRefineGeocode {
-                            self.didRefineGeocode = true
-                            // Changing `useChinaGCJ02` automatically re-runs `.task(id: geocodeTaskID)`!
-                        }
-                    }
-                }
+                self.placeName = text
             }
         }
     }
 
     private func openInAppleMaps(coord: CLLocationCoordinate2D, name: String) {
-        let placemark = MKPlacemark(coordinate: coord)
-        let mapItem = MKMapItem(placemark: placemark)
+        let mapItem = MKMapItem(placemark: MKPlacemark(coordinate: coord))
         mapItem.name = name
         mapItem.openInMaps(launchOptions: [
             MKLaunchOptionsMapCenterKey: NSValue(mkCoordinate: coord),
             MKLaunchOptionsMapSpanKey: NSValue(mkCoordinateSpan: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01))
         ])
-    }
-}
-
-/// UIKit `MKMapView` wrapper compatible with iOS 16.0+ supporting satellite toggle & pin annotation.
-private struct InspectorMapView: UIViewRepresentable {
-    let coordinate: CLLocationCoordinate2D
-    let title: String
-    let isSatellite: Bool
-
-    func makeUIView(context: Context) -> MKMapView {
-        let mv = MKMapView()
-        mv.isRotateEnabled = false
-        mv.showsCompass = true
-        mv.showsScale = true
-        let region = MKCoordinateRegion(
-            center: coordinate,
-            span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
-        )
-        mv.setRegion(region, animated: false)
-        let ann = MKPointAnnotation()
-        ann.coordinate = coordinate
-        ann.title = title
-        mv.addAnnotation(ann)
-        return mv
-    }
-
-    func updateUIView(_ mv: MKMapView, context: Context) {
-        mv.mapType = isSatellite ? .hybrid : .standard
-        if let ann = mv.annotations.first as? MKPointAnnotation {
-            let dLat = abs(ann.coordinate.latitude - coordinate.latitude)
-            let dLon = abs(ann.coordinate.longitude - coordinate.longitude)
-            if dLat > 1e-6 || dLon > 1e-6 {
-                ann.coordinate = coordinate
-                mv.setCenter(coordinate, animated: true)
-            }
-        }
     }
 }

@@ -66,8 +66,6 @@ struct BUDPSackWindow {
 struct BUDPReceiveStats {
     let bytes: Int
     let elapsedSec: Double
-    let packets: UInt32
-    let duplicates: UInt32
     var speedMBps: Double {
         guard elapsedSec > 0.0001 else { return 0 }
         return (Double(bytes) / 1_048_576.0) / elapsedSec
@@ -100,7 +98,7 @@ final class BUDPReceiver: @unchecked Sendable {
     private var cancelFlag = false
     private let cancelLock = NSLock()
 
-    init() throws {
+    init(boundIfIndex: UInt32 = 0) throws {
         let s = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard s >= 0 else { throw BUDPError.socketCreateFailed(errno) }
 
@@ -112,6 +110,10 @@ final class BUDPReceiver: @unchecked Sendable {
         _ = setsockopt(s, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
         var noSig: Int32 = 1
         _ = setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+        if boundIfIndex != 0 {
+            var ifIdx = boundIfIndex
+            _ = setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -225,8 +227,7 @@ final class BUDPReceiver: @unchecked Sendable {
     }
 
     /// Receive a single lossless BUDP block (`1..1,048,576 B`) into `Data`, calling
-    /// `onContiguous(bufferSnapshot, contiguousLen)` incrementally whenever contiguous prefix
-    /// advances by `>= progressStepBytes` so UI can progressively decode JPEG scanlines live!
+    /// `onContiguous(contiguousLen)` whenever the contiguous prefix advances by `>= progressStepBytes`.
     func receiveBlock(
         xferID: UInt32,
         expectedLen: Int,
@@ -234,7 +235,7 @@ final class BUDPReceiver: @unchecked Sendable {
         cameraBUDPPort: UInt16,
         timeoutSec: Double = 8.0,
         progressStepBytes: Int = 48 * 1024,
-        onContiguous: ((_ blockData: Data, _ contiguousLen: Int) -> Void)? = nil
+        onContiguous: ((_ contiguousLen: Int) -> Void)? = nil
     ) throws -> (Data, BUDPReceiveStats) {
         guard currentFD() >= 0 else { throw BUDPError.socketCreateFailed(EBADF) }
         guard expectedLen >= 0 && expectedLen <= 2 * 1024 * 1024 else {
@@ -323,17 +324,17 @@ final class BUDPReceiver: @unchecked Sendable {
                 let finalSack = GalleryProtocol.encodeBUDPSACK(xferID: xferID, base: win.base, mask: win.mask)
                 for _ in 0..<3 { sendRaw(finalSack, to: dst) }
                 if let cb = onContiguous {
-                    cb(out, expectedLen)
+                    cb(expectedLen)
                 }
                 break
             }
 
-            // Streaming callback whenever contiguous prefix grew by >= progressStepBytes
+            // Progress callback whenever contiguous prefix grew by >= progressStepBytes
             if let cb = onContiguous {
                 let contig = win.contiguousBytes
                 if contig - lastReportedContig >= progressStepBytes {
                     lastReportedContig = contig
-                    cb(out, contig)
+                    cb(contig)
                 }
             }
 
@@ -363,9 +364,7 @@ final class BUDPReceiver: @unchecked Sendable {
         let elapsed = CFAbsoluteTimeGetCurrent() - tStart
         let stats = BUDPReceiveStats(
             bytes: expectedLen,
-            elapsedSec: elapsed,
-            packets: win.receivedPackets,
-            duplicates: win.duplicatePackets
+            elapsedSec: elapsed
         )
         return (out, stats)
     }
@@ -394,6 +393,38 @@ final class BUDPReceiver: @unchecked Sendable {
         let rc = host.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
         guard rc == 1 else { return nil }
         return addr
+    }
+
+    static func matchingLocalInterfaceIndex(forHost host: String) -> UInt32? {
+        guard let dst = makeAddr(host: host, port: 0) else { return nil }
+        let dstHost = UInt32(bigEndian: dst.sin_addr.s_addr)
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>? = nil
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = cursor {
+            let ifa = cur.pointee
+            cursor = ifa.ifa_next
+            let flags = Int32(ifa.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            guard let mask = ifa.ifa_netmask, mask.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+
+            let name = String(cString: ifa.ifa_name)
+            guard name.hasPrefix("en") || name.hasPrefix("bridge") || name.hasPrefix("ap") else { continue }
+
+            let sinAddr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let sinMask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let ipHost = UInt32(bigEndian: sinAddr)
+            let maskHost = UInt32(bigEndian: sinMask)
+            if (ipHost >> 16) == 0xA9FE { continue }
+            if (dstHost & maskHost) == (ipHost & maskHost) {
+                let idx = if_nametoindex(ifa.ifa_name)
+                if idx != 0 { return idx }
+            }
+        }
+        return nil
     }
 
     /// Enumerate active local IPv4 Wi-Fi (`en*`) and iPhone Personal Hotspot (`bridge*`/`ap*`)

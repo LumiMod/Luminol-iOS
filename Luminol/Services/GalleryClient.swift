@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Synchronization
 
 enum GalleryClientError: LocalizedError {
     case notConnected
@@ -16,9 +17,9 @@ enum GalleryClientError: LocalizedError {
         func t(_ en: String, _ zh: String) -> String { isZH ? zh : en }
         switch self {
         case .notConnected:            return t("Not connected to camera", "未连接到相机")
-        case .connectFailed:           return t("Unable to connect to camera", "无法连接到相机")
-        case .socketIO:                return t("Network connection interrupted", "网络连接已中断")
-        case .protocolError:           return t("Unexpected response from camera", "相机响应异常")
+        case .connectFailed(let d):  return t("Unable to connect to camera (\(d))", "无法连接到相机（\(d)）")
+        case .socketIO(let e):         return t("Network connection interrupted (errno \(e))", "网络连接已中断（errno \(e)）")
+        case .protocolError(let d):    return t("Unexpected response from camera (\(d))", "相机响应异常（\(d)）")
         case .protectedOnCamera:       return t("This photo is protected on the camera and cannot be deleted", "该照片已在相机中加锁保护，无法删除")
         case .serverStatus(let st):
             if st == GalleryProtocol.Status.busy.rawValue {
@@ -49,25 +50,16 @@ final class GalleryClient: @unchecked Sendable {
     private var _budp: BUDPReceiver?
     private var _host: String = ""
     private var _localIPv4: UInt32 = 0
-    private var _tcpPort: UInt16 = GalleryProtocol.defaultTCPPort
     private var _helloInfo: GalleryProtocol.HelloResponse?
 
     // ioQueue-confined framing state
     private var nextReqID: UInt16 = 1
     private var rxBuffer = Data()
 
-    private final class TransferCancelToken: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        var isCancelled: Bool {
-            lock.lock(); defer { lock.unlock() }
-            return cancelled
-        }
-        func cancel() {
-            lock.lock()
-            cancelled = true
-            lock.unlock()
-        }
+    private final class TransferCancelToken: Sendable {
+        private let flag = Atomic<Bool>(false)
+        var isCancelled: Bool { flag.load(ordering: .relaxed) }
+        func cancel() { flag.store(true, ordering: .relaxed) }
     }
 
     // Monotonic connection epoch (bumped on disconnect / forceAbort) + per-transfer cancel token
@@ -98,13 +90,6 @@ final class GalleryClient: @unchecked Sendable {
         return ok
     }
 
-    var host: String {
-        stateLock.lock()
-        let v = _host
-        stateLock.unlock()
-        return v
-    }
-
     var helloInfo: GalleryProtocol.HelloResponse? {
         stateLock.lock()
         let v = _helloInfo
@@ -123,23 +108,10 @@ final class GalleryClient: @unchecked Sendable {
     /// non-link-local `en*`, `bridge*`, or `ap*` interfaces (includes iPhone Personal Hotspot).
     static func currentWifiIPv4s() -> Set<UInt32> {
         var result: Set<UInt32> = []
-        var ifaddr: UnsafeMutablePointer<ifaddrs>? = nil
-        guard getifaddrs(&ifaddr) == 0, let head = ifaddr else { return result }
-        defer { freeifaddrs(head) }
-        var ptr: UnsafeMutablePointer<ifaddrs>? = head
-        while let cur = ptr {
-            defer { ptr = cur.pointee.ifa_next }
-            let flags = Int32(cur.pointee.ifa_flags)
-            guard (flags & IFF_UP) != 0,
-                  (flags & IFF_RUNNING) != 0,
-                  (flags & IFF_LOOPBACK) == 0,
-                  let sa = cur.pointee.ifa_addr,
-                  sa.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let name = String(cString: cur.pointee.ifa_name)
-            guard name.hasPrefix("en") || name.hasPrefix("bridge") || name.hasPrefix("ap") else { continue }
-            let ip = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-            if ip != 0 && (UInt32(bigEndian: ip) >> 16) != 0xA9FE {
-                result.insert(ip)
+        for iface in BUDPReceiver.localLANBroadcastInterfaces() {
+            var addr = in_addr()
+            if iface.localIP.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
+                result.insert(addr.s_addr)
             }
         }
         return result
@@ -157,13 +129,25 @@ final class GalleryClient: @unchecked Sendable {
         return false
     }
 
+    private func runIO<T: Sendable>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            ioQueue.async {
+                do {
+                    cont.resume(returning: try work())
+                } catch {
+                    self.handleFatalIfNeeded(error)
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     // MARK: - Connect / Disconnect
 
     func connect(
         host: String,
         port: UInt16 = GalleryProtocol.defaultTCPPort,
-        preferHighSpeed: Bool = true,
-        enterStandby: Bool = false
+        preferHighSpeed: Bool = true
     ) async throws -> GalleryProtocol.HelloResponse {
         try await withCheckedThrowingContinuation { cont in
             ioQueue.async {
@@ -171,8 +155,7 @@ final class GalleryClient: @unchecked Sendable {
                     let info = try self.connectSync(
                         host: host,
                         port: port,
-                        preferHighSpeed: preferHighSpeed,
-                        enterStandby: enterStandby
+                        preferHighSpeed: preferHighSpeed
                     )
                     cont.resume(returning: info)
                 } catch {
@@ -255,58 +238,44 @@ final class GalleryClient: @unchecked Sendable {
     // MARK: - High-Level RPCs
 
     func listItems(slot: GallerySlotFilter, forceRescan: Bool = false) async throws -> [CameraPhotoItem] {
-        try await withCheckedThrowingContinuation { cont in
-            ioQueue.async {
-                do {
-                    var all: [CameraPhotoItem] = []
-                    var start: UInt32 = 0
-                    var first = true
-                    while true {
-                        let reqID = self.allocReqID()
-                        let payload = GalleryProtocol.encodeListPayload(
-                            slot: UInt8(slot.rawValue),
-                            forceRescan: first && forceRescan,
-                            limit: 120,
-                            startIndex: start
-                        )
-                        first = false
-                        let frame = try self.sendAndWaitResponse(
-                            cmd: .list, reqID: reqID, payload: payload, expected: .list, timeoutSec: 12.0
-                        )
-                        guard let parsed = GalleryProtocol.decodeListResponse(frame.payload) else {
-                            throw GalleryClientError.protocolError("Invalid RSP_LIST")
-                        }
-                        all.append(contentsOf: parsed.items)
-                        start += UInt32(parsed.items.count)
-                        if parsed.items.isEmpty || start >= parsed.total { break }
-                    }
-                    cont.resume(returning: all)
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
+        try await runIO {
+            var all: [CameraPhotoItem] = []
+            var start: UInt32 = 0
+            var first = true
+            while true {
+                let reqID = self.allocReqID()
+                let payload = GalleryProtocol.encodeListPayload(
+                    slot: UInt8(slot.rawValue),
+                    forceRescan: first && forceRescan,
+                    limit: 120,
+                    startIndex: start
+                )
+                first = false
+                let frame = try self.sendAndWaitResponse(
+                    cmd: .list, reqID: reqID, payload: payload, expected: .list, timeoutSec: 12.0
+                )
+                guard let parsed = GalleryProtocol.decodeListResponse(frame.payload) else {
+                    throw GalleryClientError.protocolError("Invalid RSP_LIST")
                 }
+                all.append(contentsOf: parsed.items)
+                start += UInt32(parsed.items.count)
+                if parsed.items.isEmpty || start >= parsed.total { break }
             }
+            return all
         }
     }
 
     func fetchMetadata(objID: UInt32) async throws -> PhotoExifMetadata {
-        try await withCheckedThrowingContinuation { cont in
-            ioQueue.async {
-                do {
-                    let reqID = self.allocReqID()
-                    let payload = GalleryProtocol.encodeMetaPayload(objID: objID)
-                    let frame = try self.sendAndWaitResponse(
-                        cmd: .meta, reqID: reqID, payload: payload, expected: .meta, timeoutSec: 5.0
-                    )
-                    guard let exif = GalleryProtocol.decodeExifInfo(frame.payload) else {
-                        throw GalleryClientError.protocolError("Invalid RSP_META")
-                    }
-                    cont.resume(returning: exif)
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
-                }
+        try await runIO {
+            let reqID = self.allocReqID()
+            let payload = GalleryProtocol.encodeMetaPayload(objID: objID)
+            let frame = try self.sendAndWaitResponse(
+                cmd: .meta, reqID: reqID, payload: payload, expected: .meta, timeoutSec: 5.0
+            )
+            guard let exif = GalleryProtocol.decodeExifInfo(frame.payload) else {
+                throw GalleryClientError.protocolError("Invalid RSP_META")
             }
+            return exif
         }
     }
 
@@ -376,6 +345,11 @@ final class GalleryClient: @unchecked Sendable {
                         cont.resume(returning: (unpacked, speed))
                     } catch {
                         if sentToServer {
+                            let snap = self.snapshotConnection()
+                            let xid = self.currentActiveOrLastXferID()
+                            if xid != 0, let b = snap.budp, let hp = snap.hello?.cameraBUDPPort, hp != 0, !snap.host.isEmpty {
+                                b.sendCancelSACKs(xferID: xid, cameraHost: snap.host, cameraBUDPPort: hp)
+                            }
                             try? self.sendCancelFrameSync(reqID: reqID)
                         }
                         self.handleFatalIfNeeded(error)
@@ -388,14 +362,12 @@ final class GalleryClient: @unchecked Sendable {
         }
     }
 
-    /// Stream an asset (Preview / small JPEG) into memory over pipelined double-buffered BUDP
-    /// (or TCP fallback), invoking `onStreamUpdate(fullPrefixData, receivedBytes, totalBytes, speedMBps)`.
+    /// Stream an asset (Preview / small JPEG) into memory over pipelined double-buffered BUDP.
     func streamAsset(
         objID: UInt32,
         kind: GalleryProtocol.AssetKind,
-        emitPrefixData: Bool,
         preemptOnBusy: Bool = true,
-        onStreamUpdate: @escaping @Sendable (_ prefixData: Data?, _ receivedBytes: Int, _ totalBytes: Int, _ speedMBps: Double) -> Void
+        onProgress: @escaping @Sendable (_ receivedBytes: Int, _ totalBytes: Int, _ speedMBps: Double) -> Void
     ) async throws -> (data: Data, speedMBps: Double, deliveredKind: GalleryProtocol.AssetKind, expectedSize: Int) {
         let token = TransferCancelToken()
         let startEpoch = currentConnectionEpoch()
@@ -418,15 +390,11 @@ final class GalleryClient: @unchecked Sendable {
                                 }
                                 full.reserveCapacity(totalSize)
                             },
-                            writeChunk: { chunk, offset, totalSize, mbps, emitProgress in
+                            writeChunk: { chunk, offset, totalSize, mbps in
                                 full.append(chunk)
-                                guard emitProgress else { return }
-                                let snapshot: Data? = (emitPrefixData && offset < totalSize) ? full : nil
-                                onStreamUpdate(snapshot, offset, totalSize, mbps)
+                                onProgress(offset, totalSize, mbps)
                             },
-                            onProgressOnly: { received, totalSize, mbps in
-                                onStreamUpdate(nil, received, totalSize, mbps)
-                            }
+                            onProgressOnly: onProgress
                         )
                         cont.resume(returning: (full, result.speedMBps, result.deliveredKind, result.expectedSize))
                     } catch {
@@ -468,15 +436,11 @@ final class GalleryClient: @unchecked Sendable {
                             startConnEpoch: startEpoch,
                             preemptOnBusy: preemptOnBusy,
                             prepareSink: { _ in },
-                            writeChunk: { chunk, offset, totalSize, mbps, emitProgress in
+                            writeChunk: { chunk, offset, totalSize, mbps in
                                 try fh.write(contentsOf: chunk)
-                                if emitProgress {
-                                    onProgress(offset, totalSize, mbps)
-                                }
+                                onProgress(offset, totalSize, mbps)
                             },
-                            onProgressOnly: { received, totalSize, mbps in
-                                onProgress(received, totalSize, mbps)
-                            }
+                            onProgressOnly: onProgress
                         )
                         try fh.close()
                         handle = nil
@@ -495,24 +459,16 @@ final class GalleryClient: @unchecked Sendable {
     }
 
     func setHighSpeedPerf(_ enabled: Bool) async throws -> Bool {
-        try await withCheckedThrowingContinuation { cont in
-            ioQueue.async {
-                do {
-                    let reqID = self.allocReqID()
-                    let frame = try self.sendAndWaitResponse(
-                        cmd: .setPerf,
-                        reqID: reqID,
-                        payload: GalleryProtocol.encodeSetPerfPayload(highSpeed: enabled),
-                        expected: .perf,
-                        timeoutSec: 4.0
-                    )
-                    let active = frame.payload.count >= 2 && frame.payload[frame.payload.startIndex + 1] != 0
-                    cont.resume(returning: active)
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
-                }
-            }
+        try await runIO {
+            let reqID = self.allocReqID()
+            let frame = try self.sendAndWaitResponse(
+                cmd: .setPerf,
+                reqID: reqID,
+                payload: GalleryProtocol.encodeSetPerfPayload(highSpeed: enabled),
+                expected: .perf,
+                timeoutSec: 4.0
+            )
+            return frame.payload.count >= 2 && frame.payload[frame.payload.startIndex + 1] != 0
         }
     }
 
@@ -523,108 +479,81 @@ final class GalleryClient: @unchecked Sendable {
         _ item: CameraPhotoItem,
         mask: GalleryProtocol.DeleteMask = .all
     ) async throws -> GalleryProtocol.DeleteResponse {
-        try await withCheckedThrowingContinuation { cont in
-            ioQueue.async {
-                do {
-                    let reqID = self.allocReqID()
-                    let payload = GalleryProtocol.encodeDeletePayload(item: item, mask: mask)
-                    let frame = try self.sendAndWaitResponse(
-                        cmd: .delete,
-                        reqID: reqID,
-                        payload: payload,
-                        expected: .delete,
-                        timeoutSec: 8.0
-                    )
-                    guard let rsp = GalleryProtocol.decodeDeleteResponse(frame.payload) else {
-                        throw GalleryClientError.protocolError("Invalid RSP_DELETE")
-                    }
-                    guard rsp.status == GalleryProtocol.Status.ok.rawValue else {
-                        if rsp.status == GalleryProtocol.Status.protected.rawValue {
-                            throw GalleryClientError.protectedOnCamera
-                        }
-                        throw GalleryClientError.serverStatus(rsp.status)
-                    }
-                    cont.resume(returning: rsp)
-                } catch GalleryClientError.serverStatus(let st)
-                    where st == GalleryProtocol.Status.protected.rawValue {
-                    cont.resume(throwing: GalleryClientError.protectedOnCamera)
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
+        try await runIO {
+            do {
+                let reqID = self.allocReqID()
+                let payload = GalleryProtocol.encodeDeletePayload(item: item, mask: mask)
+                let frame = try self.sendAndWaitResponse(
+                    cmd: .delete,
+                    reqID: reqID,
+                    payload: payload,
+                    expected: .delete,
+                    timeoutSec: 8.0
+                )
+                guard let rsp = GalleryProtocol.decodeDeleteResponse(frame.payload) else {
+                    throw GalleryClientError.protocolError("Invalid RSP_DELETE")
                 }
+                guard rsp.status == GalleryProtocol.Status.ok.rawValue else {
+                    if rsp.status == GalleryProtocol.Status.protected.rawValue {
+                        throw GalleryClientError.protectedOnCamera
+                    }
+                    throw GalleryClientError.serverStatus(rsp.status)
+                }
+                return rsp
+            } catch GalleryClientError.serverStatus(let st)
+                where st == GalleryProtocol.Status.protected.rawValue {
+                throw GalleryClientError.protectedOnCamera
             }
         }
     }
 
     /// Lightweight heartbeat probe (`GAL_CMD_PING` -> `GAL_RSP_PONG`).
     func ping(timeoutSec: Double = 2.0) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            ioQueue.async {
-                do {
-                    let reqID = self.allocReqID()
-                    _ = try self.sendAndWaitResponse(
-                        cmd: .ping,
-                        reqID: reqID,
-                        payload: Data(),
-                        expected: .pong,
-                        timeoutSec: timeoutSec
-                    )
-                    cont.resume()
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
-                }
-            }
+        try await runIO {
+            let reqID = self.allocReqID()
+            _ = try self.sendAndWaitResponse(
+                cmd: .ping,
+                reqID: reqID,
+                payload: Data(),
+                expected: .pong,
+                timeoutSec: timeoutSec
+            )
         }
     }
 
     /// Lightweight live-sync status poll (`GAL_CMD_POLL_STATUS`, 16-byte response).
     func pollStatus() async throws -> GalleryProtocol.StatusResponse {
-        try await withCheckedThrowingContinuation { cont in
-            ioQueue.async {
-                do {
-                    let reqID = self.allocReqID()
-                    let frame = try self.sendAndWaitResponse(
-                        cmd: .pollStatus,
-                        reqID: reqID,
-                        payload: Data(),
-                        expected: .status,
-                        timeoutSec: 3.0
-                    )
-                    guard let rsp = GalleryProtocol.decodeStatusResponse(frame.payload) else {
-                        throw GalleryClientError.protocolError("Invalid RSP_STATUS")
-                    }
-                    cont.resume(returning: rsp)
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
-                }
+        try await runIO {
+            let reqID = self.allocReqID()
+            let frame = try self.sendAndWaitResponse(
+                cmd: .pollStatus,
+                reqID: reqID,
+                payload: Data(),
+                expected: .status,
+                timeoutSec: 3.0
+            )
+            guard let rsp = GalleryProtocol.decodeStatusResponse(frame.payload) else {
+                throw GalleryClientError.protocolError("Invalid RSP_STATUS")
             }
+            return rsp
         }
     }
 
     /// Request soft screen + LiveView/CMOS standby (or wake) while keeping Wi-Fi active.
     func setCameraStandby(_ enabled: Bool) async throws -> GalleryProtocol.StandbyResponse {
-        try await withCheckedThrowingContinuation { cont in
-            ioQueue.async {
-                do {
-                    let reqID = self.allocReqID()
-                    let frame = try self.sendAndWaitResponse(
-                        cmd: .setStandby,
-                        reqID: reqID,
-                        payload: GalleryProtocol.encodeSetStandbyPayload(enabled: enabled),
-                        expected: .standby,
-                        timeoutSec: 4.0
-                    )
-                    guard let rsp = GalleryProtocol.decodeStandbyResponse(frame.payload) else {
-                        throw GalleryClientError.protocolError("Invalid RSP_STANDBY")
-                    }
-                    cont.resume(returning: rsp)
-                } catch {
-                    self.handleFatalIfNeeded(error)
-                    cont.resume(throwing: error)
-                }
+        try await runIO {
+            let reqID = self.allocReqID()
+            let frame = try self.sendAndWaitResponse(
+                cmd: .setStandby,
+                reqID: reqID,
+                payload: GalleryProtocol.encodeSetStandbyPayload(enabled: enabled),
+                expected: .standby,
+                timeoutSec: 4.0
+            )
+            guard let rsp = GalleryProtocol.decodeStandbyResponse(frame.payload) else {
+                throw GalleryClientError.protocolError("Invalid RSP_STANDBY")
             }
+            return rsp
         }
     }
 
@@ -637,7 +566,7 @@ final class GalleryClient: @unchecked Sendable {
         startConnEpoch: UInt64,
         preemptOnBusy: Bool,
         prepareSink: (Int) throws -> Void,
-        writeChunk: (_ chunk: Data, _ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double, _ emitProgress: Bool) throws -> Void,
+        writeChunk: (_ chunk: Data, _ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double) throws -> Void,
         onProgressOnly: @escaping (_ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double) -> Void
     ) throws -> (speedMBps: Double, deliveredKind: GalleryProtocol.AssetKind, expectedSize: Int) {
         try checkNotCancelled(token: token, sinceConn: startConnEpoch)
@@ -649,8 +578,13 @@ final class GalleryClient: @unchecked Sendable {
 
         // Always unwind any armed or mid-wait transfer on camera if we leave before completion.
         defer {
+            let xid = currentActiveOrLastXferID()
             setActiveXfer(0)
             if sentToServer && !completed {
+                let snap = snapshotConnection()
+                if xid != 0, let b = snap.budp, let hp = snap.hello?.cameraBUDPPort, hp != 0, !snap.host.isEmpty {
+                    b.sendCancelSACKs(xferID: xid, cameraHost: snap.host, cameraBUDPPort: hp)
+                }
                 try? sendCancelFrameSync(reqID: reqID)
             }
         }
@@ -716,80 +650,41 @@ final class GalleryClient: @unchecked Sendable {
         )
 
         var totalWritten = 0
-        if meta.transport == .budp, let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0 {
-            for chunkIdx in 0..<Int(meta.totalChunks) {
-                if totalWritten >= totalSize { break }
-                try checkNotCancelled(token: token, sinceConn: startConnEpoch)
-                let chunkXid = meta.baseXferID &+ UInt32(chunkIdx)
-                setActiveXfer(chunkXid)
+        guard meta.transport == .budp, let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0 else {
+            throw GalleryClientError.protocolError("BUDP transport unavailable")
+        }
+        for chunkIdx in 0..<Int(meta.totalChunks) {
+            if totalWritten >= totalSize { break }
+            try checkNotCancelled(token: token, sinceConn: startConnEpoch)
+            let chunkXid = meta.baseXferID &+ UInt32(chunkIdx)
+            setActiveXfer(chunkXid)
 
-                let targetChunkLen: Int
-                if chunkIdx == 0 {
-                    targetChunkLen = min(Int(meta.firstChunkSize), totalSize - totalWritten)
-                } else {
-                    targetChunkLen = min(Int(meta.nextChunkSize), totalSize - totalWritten)
-                }
-                guard targetChunkLen > 0 else {
-                    throw GalleryClientError.protocolError("Invalid chunk size (\(targetChunkLen))")
-                }
-
-                let baseOffset = totalWritten
-                let (chunkData, _) = try b.receiveBlock(
-                    xferID: chunkXid,
-                    expectedLen: targetChunkLen,
-                    cameraHost: snap.host,
-                    cameraBUDPPort: camPort,
-                    timeoutSec: 8.0,
-                    progressStepBytes: 256 * 1024,
-                    onContiguous: { _, contigLen in
-                        let nowBytes = baseOffset + contigLen
-                        let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
-                        let mbps = (Double(nowBytes) / 1_048_576.0) / dt
-                        onProgressOnly(nowBytes, totalSize, mbps)
-                    }
-                )
-
-                totalWritten += chunkData.count
-                let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
-                let mbps = (Double(totalWritten) / 1_048_576.0) / dt
-                try writeChunk(chunkData, totalWritten, totalSize, mbps, true)
+            let targetChunkLen = min(
+                Int(chunkIdx == 0 ? meta.firstChunkSize : meta.nextChunkSize),
+                totalSize - totalWritten
+            )
+            guard targetChunkLen > 0 else {
+                throw GalleryClientError.protocolError("Invalid chunk size (\(targetChunkLen))")
             }
-        } else {
-            // TCP fallback streaming (EVT_TCP_CHUNK + EVT_CHUNK_DONE)
-            var lastEmit = 0
-            var sawChunkDone = false
-            while totalWritten < totalSize {
-                try checkNotCancelled(token: token, sinceConn: startConnEpoch)
-                let f = try readNextFrameSync(timeoutSec: 8.0, cancelToken: token, cancelConnEpoch: startConnEpoch)
-                guard f.reqID == reqID else { continue }
-                if f.type == GalleryProtocol.Rsp.tcpChunk.rawValue, f.payload.count > 8 {
-                    let slice = f.payload.subdata(in: (f.payload.startIndex + 8)..<f.payload.endIndex)
-                    guard totalWritten + slice.count <= totalSize else {
-                        throw GalleryClientError.protocolError("TCP chunk overflow (\(totalWritten + slice.count)/\(totalSize))")
-                    }
-                    totalWritten += slice.count
+
+            let baseOffset = totalWritten
+            let (chunkData, _) = try b.receiveBlock(
+                xferID: chunkXid,
+                expectedLen: targetChunkLen,
+                cameraHost: snap.host,
+                cameraBUDPPort: camPort,
+                timeoutSec: 8.0,
+                progressStepBytes: 256 * 1024,
+                onContiguous: { contigLen in
+                    let nowBytes = baseOffset + contigLen
                     let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
-                    let mbps = (Double(totalWritten) / 1_048_576.0) / dt
-                    let shouldEmit = (totalWritten - lastEmit >= 48 * 1024 || totalWritten >= totalSize)
-                    if shouldEmit { lastEmit = totalWritten }
-                    try writeChunk(slice, totalWritten, totalSize, mbps, shouldEmit)
-                } else if f.type == GalleryProtocol.Rsp.chunkDone.rawValue {
-                    sawChunkDone = true
-                    if f.payload.count >= 8 {
-                        let st = UInt8(GalleryProtocol.readU32LE(f.payload, at: 4) & 0xFF)
-                        if st != GalleryProtocol.Status.ok.rawValue {
-                            throw GalleryClientError.serverStatus(st)
-                        }
-                    }
-                    break
-                } else if f.type == GalleryProtocol.Rsp.error.rawValue {
-                    let st = f.payload.first ?? GalleryProtocol.Status.ioError.rawValue
-                    throw GalleryClientError.serverStatus(st)
+                    onProgressOnly(nowBytes, totalSize, (Double(nowBytes) / 1_048_576.0) / dt)
                 }
-            }
-            if !sawChunkDone && totalWritten >= totalSize {
-                _ = try? readNextFrameSync(timeoutSec: 0.25, cancelToken: token, cancelConnEpoch: startConnEpoch)
-            }
+            )
+
+            totalWritten += chunkData.count
+            let dt = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
+            try writeChunk(chunkData, totalWritten, totalSize, (Double(totalWritten) / 1_048_576.0) / dt)
         }
 
         completed = true
@@ -803,8 +698,7 @@ final class GalleryClient: @unchecked Sendable {
     private func connectSync(
         host: String,
         port: UInt16,
-        preferHighSpeed: Bool,
-        enterStandby: Bool
+        preferHighSpeed: Bool
     ) throws -> GalleryProtocol.HelloResponse {
         disconnectSync(notifyUnexpected: false)
         guard var addr = BUDPReceiver.makeAddr(host: host, port: port) else {
@@ -832,6 +726,11 @@ final class GalleryClient: @unchecked Sendable {
         _ = setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntvl, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &keepCnt, socklen_t(MemoryLayout<Int32>.size))
+        let boundIf = BUDPReceiver.matchingLocalInterfaceIndex(forHost: host) ?? 0
+        if boundIf != 0 {
+            var ifIdx = boundIf
+            _ = setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
 
         let origFlags = fcntl(s, F_GETFL, 0)
         _ = fcntl(s, F_SETFL, origFlags | O_NONBLOCK)
@@ -878,20 +777,18 @@ final class GalleryClient: @unchecked Sendable {
             localIP = 0
         }
 
-        let receiver = try BUDPReceiver()
+        let receiver = try BUDPReceiver(boundIfIndex: boundIf)
         stateLock.lock()
         _tcpFD = s
         _budp = receiver
         _host = host
         _localIPv4 = localIP
-        _tcpPort = port
         suppressUnexpectedDisconnect = false
         stateLock.unlock()
         rxBuffer.removeAll(keepingCapacity: true)
 
         var cliFlags: GalleryProtocol.ClientFlags = [.useBUDP]
         if preferHighSpeed { cliFlags.insert(.reqHighSpeed) }
-        if enterStandby { cliFlags.insert(.enterStandby) }
         let reqID = allocReqID()
         let frame = try sendAndWaitResponse(
             cmd: .hello,
@@ -945,7 +842,8 @@ final class GalleryClient: @unchecked Sendable {
         switch error {
         case GalleryClientError.notConnected,
              GalleryClientError.socketIO,
-             GalleryClientError.protocolError:
+             GalleryClientError.protocolError,
+             BUDPError.socketCreateFailed:
             disconnectSync(notifyUnexpected: true)
         default:
             break
@@ -975,50 +873,19 @@ final class GalleryClient: @unchecked Sendable {
             payload: GalleryProtocol.encodeStreamGoPayload(baseXferID: xferID)
         )
 
-        if transport == .budp, let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0 {
-            let (data, stats) = try b.receiveBlock(
-                xferID: xferID,
-                expectedLen: totalBytes,
-                cameraHost: snap.host,
-                cameraBUDPPort: camPort,
-                timeoutSec: 8.0,
-                progressStepBytes: 64 * 1024,
-                onContiguous: { _, c in onProgress?(c, totalBytes) }
-            )
-            return (data, stats.speedMBps)
+        guard transport == .budp, let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0 else {
+            throw GalleryClientError.protocolError("BUDP transport unavailable")
         }
-
-        // TCP fallback
-        let t0 = CFAbsoluteTimeGetCurrent()
-        var out = Data()
-        guard totalBytes >= 0 && totalBytes <= 64 * 1024 * 1024 else {
-            throw GalleryClientError.protocolError("Invalid TCP transfer size (\(totalBytes) B)")
-        }
-        out.reserveCapacity(totalBytes)
-        var sawChunkDone = false
-        while out.count < totalBytes {
-            try checkNotCancelled(token: token, sinceConn: startConnEpoch)
-            let f = try readNextFrameSync(timeoutSec: 8.0, cancelToken: token, cancelConnEpoch: startConnEpoch)
-            guard f.reqID == reqID else { continue }
-            if f.type == GalleryProtocol.Rsp.tcpChunk.rawValue, f.payload.count > 8 {
-                let slice = f.payload.subdata(in: (f.payload.startIndex + 8)..<f.payload.endIndex)
-                guard out.count + slice.count <= totalBytes else {
-                    throw GalleryClientError.protocolError("TCP chunk overflow (\(out.count + slice.count)/\(totalBytes))")
-                }
-                out.append(slice)
-                onProgress?(out.count, totalBytes)
-            } else if f.type == GalleryProtocol.Rsp.chunkDone.rawValue {
-                sawChunkDone = true
-                break
-            } else if f.type == GalleryProtocol.Rsp.error.rawValue {
-                throw GalleryClientError.serverStatus(f.payload.first ?? 4)
-            }
-        }
-        if !sawChunkDone {
-            _ = try? readNextFrameSync(timeoutSec: 0.2, cancelToken: token, cancelConnEpoch: startConnEpoch)
-        }
-        let dt = max(0.001, CFAbsoluteTimeGetCurrent() - t0)
-        return (out, (Double(out.count) / 1_048_576.0) / dt)
+        let (data, stats) = try b.receiveBlock(
+            xferID: xferID,
+            expectedLen: totalBytes,
+            cameraHost: snap.host,
+            cameraBUDPPort: camPort,
+            timeoutSec: 8.0,
+            progressStepBytes: 64 * 1024,
+            onContiguous: { c in onProgress?(c, totalBytes) }
+        )
+        return (data, stats.speedMBps)
     }
 
     private func sendAndWaitResponse(

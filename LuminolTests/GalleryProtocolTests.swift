@@ -190,19 +190,11 @@ final class GalleryProtocolTests: XCTestCase {
     }
 
     func testStandbyProtocolCodecAndFlags() {
-        let cliFlags: GalleryProtocol.ClientFlags = [.useBUDP, .enterStandby]
-        XCTAssertEqual(cliFlags.rawValue, (1 << 0) | (1 << 2))
+        let cliFlags: GalleryProtocol.ClientFlags = [.useBUDP, .reqHighSpeed]
+        XCTAssertEqual(cliFlags.rawValue, (1 << 0) | (1 << 1))
         let helloPayload = GalleryProtocol.encodeHelloPayload(clientBUDPPort: 50000, flags: cliFlags)
         XCTAssertEqual(helloPayload.count, 8)
         XCTAssertEqual(GalleryProtocol.readU32LE(helloPayload, at: 4), cliFlags.rawValue)
-
-        var helloRsp = Data(repeating: 0, count: 48)
-        helloRsp[4] = 0x80 // liveSync
-        helloRsp[5] = 0x01 // standby (1 << 8)
-        let decodedHello = GalleryProtocol.decodeHelloResponse(helloRsp)
-        XCTAssertNotNil(decodedHello)
-        XCTAssertTrue(decodedHello!.supportsLiveSync)
-        XCTAssertTrue(decodedHello!.supportsStandby)
 
         var statusRsp = Data(repeating: 0, count: 16)
         statusRsp[12] = UInt8(GalleryProtocol.StatusFlags.standby.rawValue)

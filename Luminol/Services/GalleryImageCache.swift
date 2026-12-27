@@ -103,18 +103,16 @@ final class InMemoryDataLRU: @unchecked Sendable {
     }
 }
 
-/// 3-Tier Memory-Bounded Caching System for Luminol Gallery:
-///   - L1 RAM (`NSCache`): Tight memory caps (24 MB thumbs + 40 MB previews) + auto purge on memory warning
-///   - L1.5 RAM (`InMemoryDataLRU`): Strict 100 MiB memory-only LRU of full received JPG bytes (never written to disk)
-///   - L2 Persistent Disk (`Caches/LuminolGallery/`): Ephemeral previews (HEIC/JPG, 512 MB LRU) & JSON EXIF
-///   - Built-in `ImageIO` HEIC 1620×1080 encoder & EXIF/GPS extractor.
+/// Memory-bounded caching system for Luminol Gallery (iOS 18+):
+///   - L1 RAM (`NSCache`): 24 MB thumbs + 40 MB previews + auto purge on memory warning
+///   - L1.5 RAM (`InMemoryDataLRU`): Strict 100 MiB memory-only LRU of full received JPG bytes
+///   - L2 Ephemeral Disk (`Caches/LuminolGallery/previews/`): 512 MB LRU of `.heic` previews
 final class GalleryImageCache: @unchecked Sendable {
     static let shared = GalleryImageCache()
 
     /// Longest-edge cap producing exact 1620×1080 (landscape) / 1080×1620 (portrait) for 3:2 DC-S5 frames.
     static let hdMaxPixelSize: Int = 1620
     static let hdHEICQuality: CGFloat = 0.78
-    static let hdJPEGQuality: CGFloat = 0.80
     /// Strict RAM-only cap for keeping received original JPG bytes after HEIC preview encoding.
     static let maxInMemoryJPEGBytes: Int = 100 * 1024 * 1024
 
@@ -122,29 +120,20 @@ final class GalleryImageCache: @unchecked Sendable {
 
     private let thumbMem = NSCache<NSString, UIImage>()
     private let previewMem = NSCache<NSString, UIImage>()
-    private let metaMem = NSCache<NSString, BoxedExif>()
     private let fullJpegLRU = InMemoryDataLRU(maxBytes: GalleryImageCache.maxInMemoryJPEGBytes)
 
     private let ioQueue = DispatchQueue(label: "com.lumimod.luminol.gallery.cache", qos: .utility)
     private let rootURL: URL
-    private let thumbsDir: URL
     private let previewsDir: URL
-    private let metaDir: URL
     private let maxDiskBytes: Int64 = 512 * 1024 * 1024 // 512 MB
     private var previewWritesSinceTrim: Int = 0
     private var memWarnObserver: NSObjectProtocol?
-
-    private final class BoxedExif: NSObject {
-        let value: PhotoExifMetadata
-        init(_ v: PhotoExifMetadata) { self.value = v }
-    }
 
     init(rootURL: URL? = nil) {
         thumbMem.totalCostLimit = 24 * 1024 * 1024
         thumbMem.countLimit = 260
         previewMem.totalCostLimit = 40 * 1024 * 1024
         previewMem.countLimit = 5
-        metaMem.countLimit = 600
 
         if let rootURL {
             self.rootURL = rootURL
@@ -152,13 +141,8 @@ final class GalleryImageCache: @unchecked Sendable {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
             self.rootURL = caches.appendingPathComponent("LuminolGallery", isDirectory: true)
         }
-        self.thumbsDir = self.rootURL.appendingPathComponent("thumbs", isDirectory: true)
         self.previewsDir = self.rootURL.appendingPathComponent("previews", isDirectory: true)
-        self.metaDir = self.rootURL.appendingPathComponent("meta", isDirectory: true)
-
-        for d in [self.rootURL, thumbsDir, previewsDir, metaDir] {
-            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        }
+        try? FileManager.default.createDirectory(at: previewsDir, withIntermediateDirectories: true)
 
         memWarnObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -187,30 +171,16 @@ final class GalleryImageCache: @unchecked Sendable {
 
     // MARK: - RAM-Only Full JPEG LRU (100 MiB, Never Written to Disk)
 
-    var inMemoryJPEGBytes: Int {
-        fullJpegLRU.totalBytes
-    }
+    var inMemoryJPEGBytes: Int { fullJpegLRU.totalBytes }
 
     @discardableResult
     func storeInMemoryJPEG(_ data: Data, for key: String) -> Bool {
         fullJpegLRU.insert(data, for: key)
     }
 
-    func inMemoryJPEG(for key: String) -> Data? {
-        fullJpegLRU.data(for: key)
-    }
-
-    func hasInMemoryJPEG(for key: String) -> Bool {
-        fullJpegLRU.contains(key)
-    }
-
-    func touchInMemoryJPEG(for key: String) {
-        fullJpegLRU.touch(key)
-    }
-
-    func removeInMemoryJPEG(for key: String) {
-        fullJpegLRU.remove(for: key)
-    }
+    func inMemoryJPEG(for key: String) -> Data? { fullJpegLRU.data(for: key) }
+    func hasInMemoryJPEG(for key: String) -> Bool { fullJpegLRU.contains(key) }
+    func touchInMemoryJPEG(for key: String) { fullJpegLRU.touch(key) }
 
     // MARK: - Thumbnail Cache
 
@@ -220,15 +190,7 @@ final class GalleryImageCache: @unchecked Sendable {
 
     func thumbnail(for key: String) -> UIImage? {
         if let img = thumbMem.object(forKey: key as NSString) { return img }
-        // Persistent streamed thumbnails live in Application Support/LuminolLibrary/thumbs/
-        if let img = LocalMediaVault.shared.loadPersistentThumb(for: key, maxPixel: 360) {
-            thumbMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
-            return img
-        }
-        // Fallback check legacy Caches/thumbs for smooth migration
-        let url = thumbsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
-        guard let data = try? Data(contentsOf: url),
-              let img = Self.decodeImage(from: data, maxPixel: 360) else { return nil }
+        guard let img = LocalMediaVault.shared.loadPersistentThumb(for: key, maxPixel: 360) else { return nil }
         thumbMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         return img
     }
@@ -243,19 +205,14 @@ final class GalleryImageCache: @unchecked Sendable {
         return img
     }
 
-    /// Replace the L1 RAM thumbnail entry (e.g., after upgrading a low-res thumb to HD).
     func cacheDecodedThumbnail(_ img: UIImage, for key: String) {
         thumbMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
     }
 
-    // MARK: - Preview Cache
+    // MARK: - Preview Cache (.heic only)
 
-    private func previewHEICURL(for key: String) -> URL {
+    private func previewURL(for key: String) -> URL {
         previewsDir.appendingPathComponent("\(Self.safeName(key)).heic")
-    }
-
-    private func previewJPGURL(for key: String) -> URL {
-        previewsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
     }
 
     func memoryPreview(for key: String) -> UIImage? {
@@ -264,110 +221,47 @@ final class GalleryImageCache: @unchecked Sendable {
 
     func preview(for key: String) -> UIImage? {
         if let img = previewMem.object(forKey: key as NSString) { return img }
-        let fm = FileManager.default
-        let heicURL = previewHEICURL(for: key)
-        let jpgURL = previewJPGURL(for: key)
-        let url: URL
-        if fm.fileExists(atPath: heicURL.path) {
-            url = heicURL
-        } else if fm.fileExists(atPath: jpgURL.path) {
-            url = jpgURL
-        } else {
+        let url = previewURL(for: key)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let img = LocalMediaVault.decodeImage(fromFile: url, maxPixel: Self.hdMaxPixelSize, preferHDR: true) else {
             return nil
         }
-        guard let img = LocalMediaVault.decodeImage(fromFile: url, maxPixel: Self.hdMaxPixelSize, preferHDR: true) else { return nil }
         previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         touchModificationDate(url)
         return img
     }
 
     func previewDataURL(for key: String) -> URL? {
-        let fm = FileManager.default
-        let heicURL = previewHEICURL(for: key)
-        if fm.fileExists(atPath: heicURL.path) { return heicURL }
-        let jpgURL = previewJPGURL(for: key)
-        if fm.fileExists(atPath: jpgURL.path) { return jpgURL }
-        return nil
+        let url = previewURL(for: key)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    @discardableResult
-    func storePreview(data: Data, for key: String) -> UIImage? {
-        guard let img = Self.decodeImage(from: data, maxPixel: 1800) else { return nil }
-        previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
-        let url = previewJPGURL(for: key)
-        ioQueue.async { [weak self] in
-            try? data.write(to: url, options: .atomic)
-            self?.maybeTrimDiskCache()
-        }
-        return img
-    }
-
-    func storePreviewRawDataOnly(_ data: Data, decodedImage: UIImage?, for key: String) {
+    func storePreviewEncoded(_ data: Data, decodedImage: UIImage?, for key: String) {
         if let img = decodedImage {
             previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         }
-        let url = previewJPGURL(for: key)
-        ioQueue.async { [weak self] in
-            try? data.write(to: url, options: .atomic)
-            self?.maybeTrimDiskCache()
-        }
-    }
-
-    func storePreviewEncoded(_ data: Data, isHEIC: Bool, decodedImage: UIImage?, for key: String) {
-        if let img = decodedImage {
-            previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
-        }
-        let targetURL = isHEIC ? previewHEICURL(for: key) : previewJPGURL(for: key)
-        let altURL = isHEIC ? previewJPGURL(for: key) : previewHEICURL(for: key)
+        let targetURL = previewURL(for: key)
         ioQueue.async { [weak self] in
             try? data.write(to: targetURL, options: .atomic)
-            try? FileManager.default.removeItem(at: altURL)
             self?.maybeTrimDiskCache()
-        }
-    }
-
-    // MARK: - Metadata Cache
-
-    func metadata(for key: String) -> PhotoExifMetadata? {
-        if let b = metaMem.object(forKey: key as NSString) { return b.value }
-        let url = metaDir.appendingPathComponent("\(Self.safeName(key)).json")
-        guard let data = try? Data(contentsOf: url),
-              let m = try? JSONDecoder().decode(PhotoExifMetadata.self, from: data) else { return nil }
-        metaMem.setObject(BoxedExif(m), forKey: key as NSString)
-        return m
-    }
-
-    func storeMetadata(_ meta: PhotoExifMetadata, for key: String) {
-        metaMem.setObject(BoxedExif(meta), forKey: key as NSString)
-        let url = metaDir.appendingPathComponent("\(Self.safeName(key)).json")
-        ioQueue.async {
-            if let data = try? JSONEncoder().encode(meta) {
-                try? data.write(to: url, options: .atomic)
-            }
         }
     }
 
     // MARK: - Disk Usage & Eviction
 
     func diskUsageBytes() -> Int64 {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: previewsDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
         var total: Int64 = 0
-        for dir in [thumbsDir, previewsDir, metaDir] {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for u in urls {
-                if let sz = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                    total += Int64(sz)
-                }
+        for u in urls {
+            if let sz = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(sz)
             }
         }
         return total
-    }
-
-    func clearAll(completion: (() -> Void)? = nil) {
-        clearEphemeralCache(completion: completion)
     }
 
     /// Clears ONLY ephemeral preview caches (Library/Caches) and RAM caches.
@@ -375,14 +269,11 @@ final class GalleryImageCache: @unchecked Sendable {
     func clearEphemeralCache(completion: (() -> Void)? = nil) {
         thumbMem.removeAllObjects()
         previewMem.removeAllObjects()
-        metaMem.removeAllObjects()
         fullJpegLRU.removeAll()
-        let dirs = [previewsDir, thumbsDir, metaDir]
+        let dir = previewsDir
         ioQueue.async {
-            for dir in dirs {
-                try? FileManager.default.removeItem(at: dir)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            }
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             if let completion {
                 DispatchQueue.main.async(execute: completion)
             }
@@ -392,28 +283,14 @@ final class GalleryImageCache: @unchecked Sendable {
     func removePreview(for key: String) {
         previewMem.removeObject(forKey: key as NSString)
         fullJpegLRU.remove(for: key)
-        let heicURL = previewHEICURL(for: key)
-        let jpgURL = previewJPGURL(for: key)
+        let url = previewURL(for: key)
         ioQueue.async {
-            try? FileManager.default.removeItem(at: heicURL)
-            try? FileManager.default.removeItem(at: jpgURL)
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
     func removeThumbnail(for key: String) {
         thumbMem.removeObject(forKey: key as NSString)
-        let legacyURL = thumbsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
-        ioQueue.async {
-            try? FileManager.default.removeItem(at: legacyURL)
-        }
-    }
-
-    func removeMetadata(for key: String) {
-        metaMem.removeObject(forKey: key as NSString)
-        let url = metaDir.appendingPathComponent("\(Self.safeName(key)).json")
-        ioQueue.async {
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 
     private func maybeTrimDiskCache() {
@@ -428,7 +305,6 @@ final class GalleryImageCache: @unchecked Sendable {
         guard current > maxDiskBytes else { return }
         let target = Int64(Double(maxDiskBytes) * 0.75)
         var entries: [(url: URL, size: Int64, date: Date)] = []
-        // Strictly trim ONLY ephemeral previewsDir (persistent thumbs live in LocalMediaVault!)
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: previewsDir,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
@@ -454,20 +330,37 @@ final class GalleryImageCache: @unchecked Sendable {
         }
     }
 
-    // MARK: - ImageIO Decoding, HDR Gain Map Detection, HEIC 1620×1080 Encoding & EXIF/GPS Enrichment
+    // MARK: - ImageIO Decoding, HDR Gain Map & HEIC 1620×1080 Encoding
 
-    /// Returns true if the image source carries an ISO/TS 21496-1 (hdrgm / iOS 18+)
-    /// or Apple HDR Gain Map auxiliary image.
-    static func hasHDRGainMap(in src: CGImageSource) -> Bool {
-        if #available(iOS 18.0, *) {
-            if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil {
-                return true
+    private enum ImageInput {
+        case data(Data)
+        case file(URL)
+
+        func makeSource() -> CGImageSource? {
+            switch self {
+            case .data(let d): return CGImageSourceCreateWithData(d as CFData, nil)
+            case .file(let u): return CGImageSourceCreateWithURL(u as CFURL, nil)
             }
         }
-        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
-            return true
+
+        func makeCIImage(options: [CIImageOption: Any]) -> CIImage? {
+            switch self {
+            case .data(let d): return CIImage(data: d, options: options)
+            case .file(let u): return CIImage(contentsOf: u, options: options)
+            }
         }
-        return false
+
+        func readWith(_ reader: UIImageReader) -> UIImage? {
+            switch self {
+            case .data(let d): return reader.image(data: d)
+            case .file(let u): return reader.image(contentsOf: u)
+            }
+        }
+    }
+
+    static func hasHDRGainMap(in src: CGImageSource) -> Bool {
+        CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
+            || CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil
     }
 
     static func hasHDRGainMap(in data: Data) -> Bool {
@@ -475,74 +368,55 @@ final class GalleryImageCache: @unchecked Sendable {
         return hasHDRGainMap(in: src)
     }
 
-    /// Downscale once with EXIF orientation baked upright and encode to HEIC (falling back to JPEG).
-    /// On iOS 18+, HDR Gain Map sources (e.g. `hdrgm.s5p` ISO/TS 21496-1 JPEGs) are expanded via
-    /// `CIImage(.expandToHDR)` + `CIContext.createCGImage(.RGBAh, extendedLinearDisplayP3)` and
-    /// encoded with `.hdrImage` (HEIC first, ISO Gain Map JPEG fallback if HEIF drops the map).
-    /// Do NOT copy raw EXIF orientation tags into the destination to avoid double-rotation.
     static func encodeHDImage(
         from data: Data,
         maxPixel: Int = hdMaxPixelSize,
         heicQuality: CGFloat = hdHEICQuality
-    ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        let isGM = hasHDRGainMap(in: src)
-        if #available(iOS 18.0, *), isGM {
-            if let sdrCI = CIImage(data: data, options: [.applyOrientationProperty: true]),
-               let hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
-               let result = encodeHDRGainMapPreview(
-                   sdrCI: sdrCI,
-                   hdrCI: hdrCI,
-                   maxPixel: maxPixel,
-                   heicQuality: heicQuality
-               ) {
-                return result
-            }
-        }
-        guard let fallback = encodeHDImage(fromSource: src, maxPixel: maxPixel, heicQuality: heicQuality) else {
-            return nil
-        }
-        if isGM, #available(iOS 17.0, *), let liveHDR = decodeHDRImage(data: data, maxPixel: maxPixel), liveHDR.isHighDynamicRange {
-            return (fallback.data, fallback.isHEIC, liveHDR)
-        }
-        return fallback
+    ) -> (data: Data, decodedImage: UIImage)? {
+        encodeHDImage(input: .data(data), maxPixel: maxPixel, heicQuality: heicQuality)
     }
 
     static func encodeHDImage(
         fromFile url: URL,
         maxPixel: Int = hdMaxPixelSize,
         heicQuality: CGFloat = hdHEICQuality
-    ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    ) -> (data: Data, decodedImage: UIImage)? {
+        encodeHDImage(input: .file(url), maxPixel: maxPixel, heicQuality: heicQuality)
+    }
+
+    private static func encodeHDImage(
+        input: ImageInput,
+        maxPixel: Int,
+        heicQuality: CGFloat
+    ) -> (data: Data, decodedImage: UIImage)? {
+        guard let src = input.makeSource() else { return nil }
         let isGM = hasHDRGainMap(in: src)
-        if #available(iOS 18.0, *), isGM {
-            if let sdrCI = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
-               let hdrCI = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]),
-               let result = encodeHDRGainMapPreview(
-                   sdrCI: sdrCI,
-                   hdrCI: hdrCI,
-                   maxPixel: maxPixel,
-                   heicQuality: heicQuality
-               ) {
-                return result
-            }
+        if isGM,
+           let sdrCI = input.makeCIImage(options: [.applyOrientationProperty: true]),
+           let hdrCI = input.makeCIImage(options: [.applyOrientationProperty: true, .expandToHDR: true]),
+           let result = encodeHDRGainMapPreview(
+               sdrCI: sdrCI,
+               hdrCI: hdrCI,
+               maxPixel: maxPixel,
+               heicQuality: heicQuality
+           ) {
+            return result
         }
         guard let fallback = encodeHDImage(fromSource: src, maxPixel: maxPixel, heicQuality: heicQuality) else {
             return nil
         }
-        if isGM, #available(iOS 17.0, *), let liveHDR = decodeHDRImage(url: url, maxPixel: maxPixel), liveHDR.isHighDynamicRange {
-            return (fallback.data, fallback.isHEIC, liveHDR)
+        if isGM, let liveHDR = decodeHDRImage(input: input, maxPixel: maxPixel), liveHDR.isHighDynamicRange {
+            return (fallback.data, liveHDR)
         }
         return fallback
     }
 
-    @available(iOS 18.0, *)
     static func encodeHDRGainMapPreview(
         sdrCI: CIImage,
         hdrCI: CIImage,
         maxPixel: Int,
         heicQuality: CGFloat
-    ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
+    ) -> (data: Data, decodedImage: UIImage)? {
         guard hdrCI.contentHeadroom > 1.0 else { return nil }
         return autoreleasepool {
             let maxDim = max(sdrCI.extent.width, sdrCI.extent.height)
@@ -566,17 +440,7 @@ final class GalleryImageCache: @unchecked Sendable {
             ), !isoHeic.isEmpty, hasHDRGainMap(in: isoHeic) {
                 if let decodedUI = decodeHDRImage(data: isoHeic, maxPixel: maxPixel)
                     ?? renderExpandedHDRImage(scaledHDR, maxPixel: maxPixel) {
-                    return (isoHeic, true, decodedUI)
-                }
-            }
-            if let isoJpeg = hdrCIContext.jpegRepresentation(
-                of: scaledSDR,
-                colorSpace: sdrCS,
-                options: encodeOpts
-            ), !isoJpeg.isEmpty, hasHDRGainMap(in: isoJpeg) {
-                if let decodedUI = decodeHDRImage(data: isoJpeg, maxPixel: maxPixel)
-                    ?? renderExpandedHDRImage(scaledHDR, maxPixel: maxPixel) {
-                    return (isoJpeg, false, decodedUI)
+                    return (isoHeic, decodedUI)
                 }
             }
             return nil
@@ -593,7 +457,6 @@ final class GalleryImageCache: @unchecked Sendable {
         return min(requested, max(w, h))
     }
 
-    @available(iOS 17.0, *)
     private static func makeHDRReaderConfiguration(src: CGImageSource?, maxPixel: Int) -> UIImageReader.Configuration {
         var cfg = UIImageReader.Configuration()
         cfg.prefersHighDynamicRange = true
@@ -610,7 +473,6 @@ final class GalleryImageCache: @unchecked Sendable {
         return cfg
     }
 
-    @available(iOS 17.0, *)
     private static func renderExpandedHDRImage(_ hdrCI: CIImage, maxPixel: Int) -> UIImage? {
         let maxDim = max(hdrCI.extent.width, hdrCI.extent.height)
         guard maxDim > 0, !hdrCI.extent.isInfinite else { return nil }
@@ -628,39 +490,22 @@ final class GalleryImageCache: @unchecked Sendable {
         return UIImage(cgImage: cg)
     }
 
-    @available(iOS 17.0, *)
     static func decodeHDRImage(data: Data, maxPixel: Int) -> UIImage? {
-        autoreleasepool {
-            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-                  hasHDRGainMap(in: src) else {
-                return nil
-            }
-            let readerImg = UIImageReader(configuration: makeHDRReaderConfiguration(src: src, maxPixel: maxPixel))
-                .image(data: data)
-            if let readerImg, readerImg.isHighDynamicRange {
-                return readerImg
-            }
-            if let hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
-               let expanded = renderExpandedHDRImage(hdrCI, maxPixel: maxPixel) {
-                return expanded
-            }
-            return readerImg
-        }
+        decodeHDRImage(input: .data(data), maxPixel: maxPixel)
     }
 
-    @available(iOS 17.0, *)
     static func decodeHDRImage(url: URL, maxPixel: Int) -> UIImage? {
+        decodeHDRImage(input: .file(url), maxPixel: maxPixel)
+    }
+
+    private static func decodeHDRImage(input: ImageInput, maxPixel: Int) -> UIImage? {
         autoreleasepool {
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  hasHDRGainMap(in: src) else {
-                return nil
-            }
-            let readerImg = UIImageReader(configuration: makeHDRReaderConfiguration(src: src, maxPixel: maxPixel))
-                .image(contentsOf: url)
+            guard let src = input.makeSource(), hasHDRGainMap(in: src) else { return nil }
+            let readerImg = input.readWith(UIImageReader(configuration: makeHDRReaderConfiguration(src: src, maxPixel: maxPixel)))
             if let readerImg, readerImg.isHighDynamicRange {
                 return readerImg
             }
-            if let hdrCI = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+            if let hdrCI = input.makeCIImage(options: [.applyOrientationProperty: true, .expandToHDR: true]),
                let expanded = renderExpandedHDRImage(hdrCI, maxPixel: maxPixel) {
                 return expanded
             }
@@ -672,7 +517,7 @@ final class GalleryImageCache: @unchecked Sendable {
         fromSource src: CGImageSource,
         maxPixel: Int,
         heicQuality: CGFloat
-    ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
+    ) -> (data: Data, decodedImage: UIImage)? {
         autoreleasepool {
             let effMaxPixel = clampedMaxPixel(for: src, requested: maxPixel)
             let decodeOpts: [CFString: Any] = [
@@ -684,58 +529,37 @@ final class GalleryImageCache: @unchecked Sendable {
             guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, decodeOpts as CFDictionary) else {
                 return nil
             }
-
-            let decodedUI = UIImage(cgImage: cg)
-
             let heicData = NSMutableData()
             let heicProps: [CFString: Any] = [
                 kCGImageDestinationLossyCompressionQuality: heicQuality
             ]
-            if let dest = CGImageDestinationCreateWithData(
+            guard let dest = CGImageDestinationCreateWithData(
                 heicData,
                 UTType.heic.identifier as CFString,
                 1,
                 nil
-            ) {
-                CGImageDestinationAddImage(dest, cg, heicProps as CFDictionary)
-                if CGImageDestinationFinalize(dest), heicData.length > 0 {
-                    return (heicData as Data, true, decodedUI)
-                }
+            ) else {
+                return nil
             }
-
-            let jpgData = NSMutableData()
-            let jpgProps: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: hdJPEGQuality
-            ]
-            if let dest = CGImageDestinationCreateWithData(
-                jpgData,
-                UTType.jpeg.identifier as CFString,
-                1,
-                nil
-            ) {
-                CGImageDestinationAddImage(dest, cg, jpgProps as CFDictionary)
-                if CGImageDestinationFinalize(dest), jpgData.length > 0 {
-                    return (jpgData as Data, false, decodedUI)
-                }
+            CGImageDestinationAddImage(dest, cg, heicProps as CFDictionary)
+            guard CGImageDestinationFinalize(dest), heicData.length > 0 else {
+                return nil
             }
-
-            return nil
+            return (heicData as Data, UIImage(cgImage: cg))
         }
     }
 
     static func decodeImage(from data: Data, maxPixel: Int, preferHDR: Bool = false) -> UIImage? {
         autoreleasepool {
-            if preferHDR, #available(iOS 17.0, *) {
-                if let hdr = decodeHDRImage(data: data, maxPixel: maxPixel) {
-                    return hdr
-                }
+            if preferHDR, let hdr = decodeHDRImage(data: data, maxPixel: maxPixel) {
+                return hdr
             }
             guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-            return decodeImage(fromSource: src, maxPixel: maxPixel, preferHDR: false)
+            return decodeImage(fromSource: src, maxPixel: maxPixel)
         }
     }
 
-    static func decodeImage(fromSource src: CGImageSource, maxPixel: Int, preferHDR: Bool = false) -> UIImage? {
+    static func decodeImage(fromSource src: CGImageSource, maxPixel: Int) -> UIImage? {
         autoreleasepool {
             let effMaxPixel = clampedMaxPixel(for: src, requested: maxPixel)
             let opts: [CFString: Any] = [
@@ -744,10 +568,8 @@ final class GalleryImageCache: @unchecked Sendable {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: effMaxPixel
             ]
-            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                return UIImage(cgImage: cg)
-            }
-            return nil
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
         }
     }
 
@@ -779,23 +601,6 @@ final class GalleryImageCache: @unchecked Sendable {
                 }
             }
 
-            let fNum = exif?[kCGImagePropertyExifFNumber] as? Double
-            let isoArr = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int]
-            let iso = isoArr?.first
-            let focal = exif?[kCGImagePropertyExifFocalLength] as? Double
-            let focal35 = exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Int
-            let evBias = exif?[kCGImagePropertyExifExposureBiasValue] as? Double
-            let metering = exif?[kCGImagePropertyExifMeteringMode] as? Int
-            let wb = exif?[kCGImagePropertyExifWhiteBalance] as? Int
-            let prog = exif?[kCGImagePropertyExifExposureProgram] as? Int
-            let flash = exif?[kCGImagePropertyExifFlash] as? Int
-            let cs = exif?[kCGImagePropertyExifColorSpace] as? Int
-            let dateTaken = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
-                ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
-            let offsetTime = exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String
-            let model = tiff?[kCGImagePropertyTIFFModel] as? String
-            let lens = exif?[kCGImagePropertyExifLensModel] as? String
-
             var coord: CLLocationCoordinate2D? = nil
             var altM: Double? = nil
             if let gps {
@@ -822,20 +627,21 @@ final class GalleryImageCache: @unchecked Sendable {
                 orientation: orientation,
                 exposureNum: expNum,
                 exposureDen: expDen,
-                fNumber: fNum,
-                iso: iso,
-                focalLengthMM: focal,
-                focalLength35MM: focal35,
-                evBias: evBias,
-                meteringMode: metering,
-                whiteBalance: wb,
-                exposureProgram: prog,
-                flash: flash,
-                colorSpace: cs,
-                dateTaken: dateTaken,
-                offsetTime: offsetTime,
-                cameraModel: model,
-                lensModel: lens,
+                fNumber: exif?[kCGImagePropertyExifFNumber] as? Double,
+                iso: (exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int])?.first,
+                focalLengthMM: exif?[kCGImagePropertyExifFocalLength] as? Double,
+                focalLength35MM: exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Int,
+                evBias: exif?[kCGImagePropertyExifExposureBiasValue] as? Double,
+                meteringMode: exif?[kCGImagePropertyExifMeteringMode] as? Int,
+                whiteBalance: exif?[kCGImagePropertyExifWhiteBalance] as? Int,
+                exposureProgram: exif?[kCGImagePropertyExifExposureProgram] as? Int,
+                flash: exif?[kCGImagePropertyExifFlash] as? Int,
+                colorSpace: exif?[kCGImagePropertyExifColorSpace] as? Int,
+                dateTaken: (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+                    ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String),
+                offsetTime: exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String,
+                cameraModel: tiff?[kCGImagePropertyTIFFModel] as? String,
+                lensModel: exif?[kCGImagePropertyExifLensModel] as? String,
                 coordinate: coord,
                 altitudeMeters: altM,
                 hasEmbeddedPreview: false
@@ -843,7 +649,7 @@ final class GalleryImageCache: @unchecked Sendable {
         }
     }
 
-    private static func safeName(_ key: String) -> String {
+    static func safeName(_ key: String) -> String {
         key.map { ch in
             (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-")) ? ch : "_"
         }.reduce(into: "") { $0.append($1) }

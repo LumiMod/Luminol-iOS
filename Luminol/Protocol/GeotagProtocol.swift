@@ -13,8 +13,6 @@ enum GeotagProtocol {
     static let wifiCtrlCharUUID  = CBUUID(string: "7C4E0005-5A3B-4D9E-9F1A-6C8D2B4E0001")
 
     static let wifiProtoVersion: UInt8 = 1
-    static let wifiTunnelMagic0: UInt8 = 0x57 // 'W'
-    static let wifiTunnelMagic1: UInt8 = 0x46 // 'F'
 
     /// Unix timestamp for 1980-01-06 00:00:00 UTC (DC-S5 native GPS epoch base).
     static let gpsEpochUnixOffset: Int64 = 315_964_800
@@ -197,6 +195,7 @@ enum GeotagProtocol {
         guard data.count >= 8 else { return nil }
         let base = data.startIndex
         let proto = data[base]
+        guard proto == 1 else { return nil }
         let flags = StatusFlags(rawValue: data[base + 1])
         let cmd = CameraCommand(rawValue: data[base + 2]) ?? .info
         let ageDiv2 = data[base + 3]
@@ -220,25 +219,6 @@ enum GeotagProtocol {
         seq: UInt8
     ) -> Data {
         Data([wifiProtoVersion, op.rawValue, flags.rawValue, seq])
-    }
-
-    /// Encode a 6-byte zero-cache tunneled `WIFI_CTRL` command (`"WF"` + 4B cmd) for `7C4E0003`.
-    /// Bypasses stale iOS CoreBluetooth GATT caches when `7C4E0005` isn't in the cached table.
-    static func encodeTunneledWifiCommand(
-        op: WifiControlOp,
-        flags: WifiControlCmdFlags = [],
-        seq: UInt8
-    ) -> Data {
-        Data([wifiTunnelMagic0, wifiTunnelMagic1, wifiProtoVersion, op.rawValue, flags.rawValue, seq])
-    }
-
-    /// Decode a tunneled `WIFI_CTRL` status notification sent on `7C4E0004` (`"WF"` + 16..78B payload).
-    /// Returns `nil` for standard 8-byte `CAM_STATUS` packets (zero collision).
-    static func decodeTunneledWifiStatus(_ data: Data) -> CameraWifiStatus? {
-        guard data.count >= 18 else { return nil }
-        let base = data.startIndex
-        guard data[base] == wifiTunnelMagic0, data[base + 1] == wifiTunnelMagic1 else { return nil }
-        return decodeWifiStatus(data.dropFirst(2))
     }
 
     /// Decode a `WIFI_CTRL` status/notify payload (`16 + ssid_len + psk_len` bytes).
@@ -299,12 +279,7 @@ enum GeotagProtocol {
         )
     }
 
-    private static func appendLE(_ value: UInt16, to data: inout Data) {
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-    }
-
-    private static func appendLE(_ value: UInt32, to data: inout Data) {
+    private static func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var le = value.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }

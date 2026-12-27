@@ -225,31 +225,21 @@ final class GeotagProtocolTests: XCTestCase {
         XCTAssertNil(GeotagProtocol.decodeWifiStatus(Data([0x01, 0x00, 0x00])))
     }
 
-    func testZeroCacheTunnelWireParityAndNoCamStatusCollision() throws {
-        let cmd = GeotagProtocol.encodeTunneledWifiCommand(op: .startAP5G, flags: [.highSpeed], seq: 5)
-        XCTAssertEqual(cmd, Data([0x57, 0x46, 0x01, 0x01, 0x01, 0x05]))
+    func testDecodeCameraStatusHandlesNonZeroStartIndexAndRejectsBadProto() throws {
+        let padded = Data([0xAA, 0xBB, 0x01, 0x05, 0x01, 0x05, 0x2A, 0x00, 0x03, 0x00])
+        let slice = padded[2..<10]
+        XCTAssertEqual(slice.startIndex, 2)
+        let st = try XCTUnwrap(GeotagProtocol.decodeCameraStatus(slice))
+        XCTAssertEqual(st.protoVersion, 1)
+        XCTAssertTrue(st.flags.contains(.hasFix))
+        XCTAssertTrue(st.flags.contains(.lowPowerActive))
+        XCTAssertEqual(st.command, .needFix)
+        XCTAssertEqual(st.fixAgeSeconds, 10)
+        XCTAssertEqual(st.gpsRxCount, 42)
+        XCTAssertEqual(st.clkSyncCount, 3)
 
-        // Standard 8-byte CAM_STATUS MUST never be misparsed as a tunneled Wi-Fi status
-        let normalCamStatus = Data([0x01, 0x0F, 0x01, 0x05, 0x2A, 0x00, 0x03, 0x00])
-        XCTAssertNil(GeotagProtocol.decodeTunneledWifiStatus(normalCamStatus))
-
-        // Valid tunneled AP_READY payload on 7C4E0004 ("WF" + 16B header + SSID + PSK)
-        let ssid = Array("Luminol-S5-9F01".utf8)
-        let psk = Array("QWERTY2345".utf8)
-        var tun = Data([
-            0x57, 0x46,
-            0x01, 0x02, 0x0B, 0x05, 36, 0x00, 0x05, UInt8(ssid.count),
-            192, 168, 54, 1, 0xD4, 0x15, UInt8(psk.count), 0x00
-        ])
-        tun.append(contentsOf: ssid)
-        tun.append(contentsOf: psk)
-        let decoded = try XCTUnwrap(GeotagProtocol.decodeTunneledWifiStatus(tun))
-        XCTAssertEqual(decoded.state, .apReady)
-        XCTAssertEqual(decoded.ssid, "Luminol-S5-9F01")
-        XCTAssertEqual(decoded.psk, "QWERTY2345")
-        XCTAssertEqual(decoded.ipAddress, "192.168.54.1")
-        XCTAssertEqual(decoded.tcpPort, 5588)
-        XCTAssertFalse(decoded.isTruncated)
+        let badProto = Data([0x02, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00])
+        XCTAssertNil(GeotagProtocol.decodeCameraStatus(badProto))
     }
 
     private func readU16LE(_ data: Data, _ offset: Int) -> UInt16 {

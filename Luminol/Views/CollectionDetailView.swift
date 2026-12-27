@@ -53,8 +53,10 @@ struct CollectionDetailView: View {
     }
 
     var body: some View {
+        let currentAssets = displayAssets
+        let currentSelected = currentAssets.filter { selectedHashes.contains($0.assetHash) }
         Group {
-            if displayAssets.isEmpty {
+            if currentAssets.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: emptyIcon)
                         .font(.largeTitle)
@@ -93,7 +95,7 @@ struct CollectionDetailView: View {
                         }
 
                         LazyVGrid(columns: exactColumns, alignment: .leading, spacing: 2) {
-                            ForEach(displayAssets) { asset in
+                            ForEach(currentAssets) { asset in
                                 LibraryGridCell(
                                     asset: asset,
                                     thumbnail: store.thumbnails[asset.assetHash],
@@ -120,7 +122,13 @@ struct CollectionDetailView: View {
                                     }
                                 }
                                 .conditionalContextMenu(enabled: !isSelecting) {
-                                    cellContextMenu(for: asset)
+                                    AssetContextMenuContent(
+                                        store: store,
+                                        asset: asset,
+                                        lang: lang,
+                                        collection: collection,
+                                        onRequestDelete: { pendingDeleteAssets = [$0] }
+                                    )
                                 }
                             }
                         }
@@ -130,7 +138,7 @@ struct CollectionDetailView: View {
                         .background(
                             ScrollViewScrubBridge(
                                 isEnabled: isSelecting,
-                                orderedHashes: isSelecting ? displayAssets.map(\.assetHash) : [],
+                                orderedHashes: isSelecting ? currentAssets.map(\.assetHash) : [],
                                 frameStore: scrubFrameStore,
                                 selectedHashes: $selectedHashes
                             )
@@ -141,14 +149,18 @@ struct CollectionDetailView: View {
         }
         .navigationTitle(
             isSelecting
-                ? (selectedHashes.isEmpty
+                ? (currentSelected.isEmpty
                     ? lang.t("Select Photos", "选择照片")
-                    : lang.t("\(selectedAssets.count) Selected", "已选 \(selectedAssets.count) 张"))
+                    : lang.t("\(currentSelected.count) Selected", "已选 \(currentSelected.count) 张"))
                 : title
         )
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: displayAssets.isEmpty) { isEmpty in
-            if isEmpty && isSelecting {
+        .onChange(of: store.catalogVersion) {
+            let valid = Set(displayAssets.map(\.assetHash))
+            if !selectedHashes.isEmpty {
+                selectedHashes.formIntersection(valid)
+            }
+            if valid.isEmpty && isSelecting {
                 isSelecting = false
                 selectedHashes.removeAll()
             }
@@ -195,67 +207,22 @@ struct CollectionDetailView: View {
                 }
                 if isSelecting {
                     Menu {
-                            Button {
-                                store.downloadAndSave(assets: selectedAssets, format: .jpg, lang: lang)
+                        BatchSelectionMenuContent(
+                            store: store,
+                            selectedAssets: selectedAssets,
+                            lang: lang,
+                            removalCollectionID: collection?.id,
+                            onAddToCollection: { showAddToCollection = true },
+                            onRequestDelete: { pendingDeleteAssets = $0 },
+                            onClearSelection: {
                                 isSelecting = false
                                 selectedHashes.removeAll()
-                            } label: {
-                                Label(lang.t("Download JPG", "下载 JPG"), systemImage: "arrow.down.circle")
                             }
-                            if selectedAssets.contains(where: { $0.mediaType == .rawJpeg }) {
-                                Button {
-                                    store.downloadAndSave(assets: selectedAssets, format: .jpgAndRaw, lang: lang)
-                                    isSelecting = false
-                                    selectedHashes.removeAll()
-                                } label: {
-                                    Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
-                                }
-                            }
-                            if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
-                                Button {
-                                    store.downloadAndSave(assets: selectedAssets, format: .rawOnly, lang: lang)
-                                    isSelecting = false
-                                    selectedHashes.removeAll()
-                                } label: {
-                                    Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
-                                }
-                            }
-                            Divider()
-                            Button {
-                                store.addAssets(selectedAssets, toCollection: PhotoCollection.favoritesID, lang: lang)
-                                isSelecting = false
-                                selectedHashes.removeAll()
-                            } label: {
-                                Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart")
-                            }
-                            Button {
-                                showAddToCollection = true
-                            } label: {
-                                Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
-                            }
-                            if let col = collection {
-                                Divider()
-                                Button(role: .destructive) {
-                                    store.removeAssets(Array(selectedHashes), fromCollection: col.id)
-                                    isSelecting = false
-                                    selectedHashes.removeAll()
-                                } label: {
-                                    Label(lang.t("Remove from Collection", "移出此收藏集"), systemImage: "minus.circle")
-                                }
-                            }
-                            if store.connectionState.isConnected && store.cameraSupportsDelete &&
-                                selectedAssets.contains(where: { store.isAssetLiveOnCamera($0.assetHash) }) {
-                                Divider()
-                                Button(role: .destructive) {
-                                    pendingDeleteAssets = selectedAssets.filter { store.isAssetLiveOnCamera($0.assetHash) }
-                                } label: {
-                                    Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .disabled(selectedAssets.isEmpty)
+                        )
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .disabled(selectedAssets.isEmpty)
                 } else if !displayAssets.isEmpty {
                     Button(lang.t("Select", "选择")) {
                         isSelecting = true
@@ -275,16 +242,18 @@ struct CollectionDetailView: View {
         .sheet(isPresented: $showAddToCollection) {
             AddToCollectionSheet(store: store, assets: selectedAssets, lang: lang)
         }
-        .onChange(of: isSelecting) { selecting in
+        .onChange(of: isSelecting) { _, selecting in
             if !selecting {
                 scrubFrameStore.frames.removeAll(keepingCapacity: false)
             }
         }
         .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
             Task {
-                _ = await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang)
-                selectedHashes.removeAll()
-                isSelecting = false
+                let deleted = await store.deleteFromCamera(assets: toDelete, mask: .all, slotFilter: .all, lang: lang)
+                if !deleted.isEmpty {
+                    selectedHashes.removeAll()
+                    isSelecting = false
+                }
             }
         }
     }
@@ -297,66 +266,6 @@ struct CollectionDetailView: View {
             return "iphone"
         case .pendingAutoCopy:
             return "arrow.down.circle"
-        }
-    }
-
-    @ViewBuilder
-    private func cellContextMenu(for asset: LibraryAsset) -> some View {
-        Button {
-            _ = store.toggleFavorite(for: asset)
-        } label: {
-            Label(
-                asset.isFavorited ? lang.t("Unfavorite", "取消收藏") : lang.t("Favorite", "收藏"),
-                systemImage: asset.isFavorited ? "heart.slash" : "heart"
-            )
-        }
-
-        // Default 1-tap JPG download (zero confirmation)
-        Button {
-            store.downloadAndSave(assets: [asset], format: .jpg, lang: lang)
-        } label: {
-            Label(
-                asset.mediaType.isVideo ? lang.t("Download Video", "下载视频") : lang.t("Download JPG", "下载 JPG"),
-                systemImage: "arrow.down.circle"
-            )
-        }
-
-        if asset.mediaType == .rawJpeg {
-            Button {
-                store.downloadAndSave(assets: [asset], format: .jpgAndRaw, lang: lang)
-            } label: {
-                Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
-            }
-        }
-        if asset.mediaType.hasRAW {
-            Button {
-                store.downloadAndSave(assets: [asset], format: .rawOnly, lang: lang)
-            } label: {
-                Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
-            }
-        }
-
-        if let col = collection {
-            Divider()
-            Button {
-                store.setCollectionCover(id: col.id, assetHash: asset.assetHash)
-            } label: {
-                Label(lang.t("Set as Cover", "设为封面"), systemImage: "photo.badge.checkmark")
-            }
-            Button(role: .destructive) {
-                store.removeAssets([asset.assetHash], fromCollection: col.id)
-            } label: {
-                Label(lang.t("Remove from Collection", "从收藏集移除"), systemImage: "minus.circle")
-            }
-        }
-
-        if store.connectionState.isConnected && store.cameraSupportsDelete && store.isAssetLiveOnCamera(asset.assetHash) {
-            Divider()
-            Button(role: .destructive) {
-                pendingDeleteAssets = [asset]
-            } label: {
-                Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
-            }
         }
     }
 }

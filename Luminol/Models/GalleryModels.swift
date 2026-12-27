@@ -96,9 +96,6 @@ struct CameraPhotoItem: Identifiable, Hashable, Codable {
     var primarySizeBytes: UInt32 {
         mediaType == .raw ? rawSize : jpgSize
     }
-
-    /// Timezone-independent deterministic SHA-256 fingerprint across sessions & slot swaps.
-    var cacheKey: String { assetHash }
 }
 
 enum DownloadFormatOption: String, CaseIterable, Identifiable {

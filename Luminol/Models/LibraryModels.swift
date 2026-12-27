@@ -23,17 +23,6 @@ enum PhotoAssetHash {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Secondary match key used during catalog reconciliation to recognize the same logical photo
-    /// when e.g. only the `.RW2` sidecar of a RAW+JPG pair was deleted on camera.
-    static func secondaryMatchKey(
-        dirName: String,
-        stem: String,
-        captureWallClock: String,
-        jpgSize: UInt64
-    ) -> String {
-        "\(dirName.uppercased())|\(stem.uppercased())|\(captureWallClock)|\(jpgSize)"
-    }
-
     /// Parses a `YYYYMMDD_HHMMSS` wall-clock string into a `Date` using the specified calendar (defaults to current).
     static func date(from wallClock: String, calendar: Calendar = .current) -> Date {
         let clean = wallClock.replacingOccurrences(of: "_", with: "")
@@ -64,25 +53,6 @@ enum PhotoAssetHash {
             c.hour ?? 0, c.minute ?? 0, c.second ?? 0
         )
     }
-
-    /// Streams a file on disk through SHA-256 with constant ~1 MB memory footprint.
-    static func sha256File(url: URL) -> String? {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? fh.close() }
-        var hasher = SHA256()
-        let chunkSize = 1024 * 1024
-        while true {
-            let chunk: Data
-            do {
-                guard let data = try fh.read(upToCount: chunkSize), !data.isEmpty else { break }
-                chunk = data
-            } catch {
-                return nil
-            }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
 }
 
 enum CameraPresenceStatus: Int, Codable, Hashable {
@@ -97,7 +67,6 @@ enum LocalCopyState: Int, Codable, Hashable {
     case queued = 1
     case downloading = 2
     case ready = 3
-    case failed = 4
 }
 
 enum VaultMediaKind: Int, Codable, Hashable {
@@ -116,7 +85,6 @@ enum CollectionSortMode: Int, Codable, CaseIterable, Identifiable {
     case captureDesc = 0
     case captureAsc = 1
     case addedDesc = 2
-    case manual = 3
 
     var id: Int { rawValue }
 
@@ -125,7 +93,6 @@ enum CollectionSortMode: Int, Codable, CaseIterable, Identifiable {
         case .captureDesc: return lang.t("Newest First", "按拍摄时间（新→旧）")
         case .captureAsc:  return lang.t("Oldest First", "按拍摄时间（旧→新）")
         case .addedDesc:   return lang.t("Recently Added", "按加入时间")
-        case .manual:      return lang.t("Custom Order", "手动排序")
         }
     }
 }
@@ -160,7 +127,6 @@ struct LiveCameraRef: Hashable {
 
 struct LibraryAsset: Identifiable, Hashable, Codable {
     let assetHash: String
-    var contentSHA256: String?
     var dirName: String
     var stem: String
     var mediaType: CameraMediaType
@@ -179,14 +145,10 @@ struct LibraryAsset: Identifiable, Hashable, Codable {
     var vaultKind: VaultMediaKind
     var downloadedToPhotos: Bool
     var phAssetLocalID: String?
-    var downloadedAt: Date?
 
     // Camera reconciliation state
     var cameraStatus: CameraPresenceStatus
     var lastSlotIndex: Int
-    var lastCameraID: String?
-    var lastSeenAt: Date?
-    var deletedDetectedAt: Date?
 
     // Collection denormalized flags
     var isFavorited: Bool
@@ -213,16 +175,6 @@ struct LibraryAsset: Identifiable, Hashable, Codable {
     var primarySizeBytes: UInt32 {
         let val = mediaType == .raw ? rawSize : jpgSize
         return UInt32(min(UInt64(UInt32.max), val))
-    }
-
-    var fileExtensionForVault: String {
-        switch mediaType {
-        case .mp4: return "MP4"
-        case .mov: return "MOV"
-        case .raw: return "RW2"
-        case .jpeg, .rawJpeg:
-            return isHSP ? "HSP" : "JPG"
-        }
     }
 
     func toCameraPhotoItem(liveRef: LiveCameraRef? = nil) -> CameraPhotoItem {
@@ -258,11 +210,6 @@ struct LibraryAsset: Identifiable, Hashable, Codable {
         }
         return a.assetHash > b.assetHash
     }
-
-    static func compareCaptureAsc(_ a: LibraryAsset, _ b: LibraryAsset) -> Bool {
-        if a.assetHash == b.assetHash { return false }
-        return !compareCaptureDesc(a, b)
-    }
 }
 
 struct PhotoCollection: Identifiable, Hashable, Codable {
@@ -289,20 +236,17 @@ struct ReconciliationResult {
     let deletedHashes: [String]
     let differentCardDetected: Bool
     let pendingAutoCopyHashes: [String]
-    let hashAliases: [String: String] // cameraHash -> canonical DB assetHash (for RAW+JPG sidecar deletion)
 }
 
 struct VaultStorageBreakdown: Equatable {
     let persistentThumbsBytes: Int64
     let vaultOriginalsBytes: Int64
-    let pinnedPreviewsBytes: Int64
     let ephemeralCacheBytes: Int64
     let orphanedDeletedThumbCount: Int
 
     static let zero = VaultStorageBreakdown(
         persistentThumbsBytes: 0,
         vaultOriginalsBytes: 0,
-        pinnedPreviewsBytes: 0,
         ephemeralCacheBytes: 0,
         orphanedDeletedThumbCount: 0
     )

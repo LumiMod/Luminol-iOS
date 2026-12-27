@@ -52,14 +52,11 @@ struct PhotoViewerView: View {
 
     private var canDeleteCurrentOnCamera: Bool {
         guard let a = currentAsset else { return false }
-        return store.connectionState.isConnected && store.cameraSupportsDelete && store.isAssetLiveOnCamera(a.assetHash)
+        return store.connectionState.isConnected && store.isAssetLiveOnCamera(a.assetHash)
     }
 
     private func isCurrentImageHDR(for assetHash: String) -> Bool {
-        if #available(iOS 17.0, *) {
-            return store.previewImages[assetHash]?.isHighDynamicRange == true
-        }
-        return false
+        store.previewImages[assetHash]?.isHighDynamicRange == true
     }
 
     var body: some View {
@@ -108,9 +105,12 @@ struct PhotoViewerView: View {
                             let updatedList = store.allPhotosDisplayAssets
                             viewerItems = updatedList
                             if let idx = updatedList.firstIndex(where: { $0.assetHash == newest.assetHash }) {
+                                let indexChanged = (idx != currentIndex)
                                 currentIndex = idx
                                 pagerResetToken += 1
-                                store.openViewerAsset(newest, in: updatedList)
+                                if !indexChanged {
+                                    store.openViewerAsset(newest, in: updatedList)
+                                }
                             }
                             store.clearLatestArrivedHint()
                         } label: {
@@ -155,7 +155,7 @@ struct PhotoViewerView: View {
                 store.openViewerAsset(a, in: viewerItems)
             }
         }
-        .onChange(of: currentIndex) { _ in
+        .onChange(of: currentIndex) {
             if let a = currentAsset {
                 store.openViewerAsset(a, in: viewerItems)
             }
@@ -203,16 +203,22 @@ struct PhotoViewerView: View {
         }
         .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
             Task {
-                let deleted = Set(await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang))
+                let effSlot: GallerySlotFilter = allowLiveJump ? store.slotFilter : .all
+                let deleted = Set(await store.deleteFromCamera(assets: toDelete, mask: .all, slotFilter: effSlot, lang: lang))
                 guard !deleted.isEmpty else { return }
-                let remaining = viewerItems.filter { !deleted.contains($0.assetHash) }
+                let remaining = viewerItems.filter { item in
+                    guard deleted.contains(item.assetHash) else { return true }
+                    return !allowLiveJump && (store.asset(for: item.assetHash)?.isLocallyAvailable ?? item.isLocallyAvailable)
+                }
                 if remaining.isEmpty {
                     dismiss()
                 } else {
                     viewerItems = remaining
-                    currentIndex = min(currentIndex, remaining.count - 1)
+                    let nextIdx = min(currentIndex, remaining.count - 1)
+                    let indexChanged = (nextIdx != currentIndex)
+                    currentIndex = nextIdx
                     pagerResetToken += 1
-                    if let next = currentAsset {
+                    if !indexChanged, let next = currentAsset {
                         store.openViewerAsset(next, in: remaining)
                     }
                 }
@@ -741,9 +747,7 @@ private final class ZoomablePhotoPageController: UIViewController, UIScrollViewD
         imageView.contentMode = .scaleAspectFit
         imageView.frame = scrollView.bounds
         imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        if #available(iOS 17.0, *) {
-            imageView.preferredImageDynamicRange = .high
-        }
+        imageView.preferredImageDynamicRange = .high
         scrollView.addSubview(imageView)
 
         spinner.color = .white

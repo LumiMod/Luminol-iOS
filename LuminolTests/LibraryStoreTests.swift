@@ -1,5 +1,6 @@
 import XCTest
 import CoreImage
+import SQLite3
 @testable import Luminol
 
 final class LibraryStoreTests: XCTestCase {
@@ -75,7 +76,7 @@ final class LibraryStoreTests: XCTestCase {
         let c = makeItem(objID: 3, dir: "101_PANA", stem: "P1000001", wallClock: "20261227_100000")
         let d = makeItem(objID: 4, dir: "100_PANA", stem: "P1000001", wallClock: "20261227_100001")
 
-        _ = db.reconcileCatalog(liveItems: [a, b, c, d], scannedSlots: [0], cameraID: "S5")
+        _ = db.reconcileCatalog(liveItems: [a, b, c, d], scannedSlots: [0])
         let sorted = db.loadAllAssets()
         XCTAssertEqual(sorted.map { "\($0.dirName)/\($0.stem)/\($0.captureWallClock)" }, [
             "100_PANA/P1000001/20261227_100001",
@@ -91,14 +92,12 @@ final class LibraryStoreTests: XCTestCase {
             makeItem(objID: 2, stem: "P1000002", wallClock: "20261227_100002"),
             makeItem(objID: 3, stem: "P1000003", wallClock: "20261227_100003")
         ]
-        _ = db.reconcileCatalog(liveItems: items, scannedSlots: [0], cameraID: "S5")
+        _ = db.reconcileCatalog(liveItems: items, scannedSlots: [0])
 
         XCTAssertTrue(db.toggleFavorite(assetHash: items[0].assetHash))
         let col = db.createCollection(title: "Japan Trip")
         db.addAssets([items[0].assetHash, items[2].assetHash], toCollection: col.id)
-        db.updateCollectionSort(id: col.id, mode: .manual)
-        db.reorderCollectionItem(collectionID: col.id, assetHash: items[2].assetHash, newRank: 100)
-        db.reorderCollectionItem(collectionID: col.id, assetHash: items[0].assetHash, newRank: 200)
+        db.updateCollectionSort(id: col.id, mode: .captureAsc)
 
         // Reopen DB from disk and verify persistence
         let db2 = LibraryDatabase(url: tempDir.appendingPathComponent("library.sqlite"))
@@ -107,9 +106,10 @@ final class LibraryStoreTests: XCTestCase {
         let reopenedCol = cols.first(where: { $0.id == col.id })
         XCTAssertEqual(reopenedCol?.title, "Japan Trip")
         XCTAssertEqual(reopenedCol?.itemCount, 2)
+        XCTAssertEqual(reopenedCol?.sortMode, .captureAsc)
         XCTAssertEqual(
-            db2.loadCollectionAssetHashes(collectionID: col.id, sortMode: .manual),
-            [items[2].assetHash, items[0].assetHash]
+            db2.loadCollectionAssetHashes(collectionID: col.id, sortMode: .captureAsc),
+            [items[0].assetHash, items[2].assetHash]
         )
         XCTAssertEqual(db2.asset(for: items[0].assetHash)?.isFavorited, true)
     }
@@ -118,7 +118,7 @@ final class LibraryStoreTests: XCTestCase {
         let cardA = (1...6).map { i in
             makeItem(objID: UInt32(i), stem: String(format: "P100000%d", i), wallClock: "20261227_10000\(i)")
         }
-        let r1 = db.reconcileCatalog(liveItems: cardA, scannedSlots: [0], cameraID: "S5")
+        let r1 = db.reconcileCatalog(liveItems: cardA, scannedSlots: [0])
         XCTAssertEqual(r1.addedHashes.count, 6)
         XCTAssertFalse(r1.differentCardDetected)
 
@@ -130,7 +130,7 @@ final class LibraryStoreTests: XCTestCase {
         let cardAAfter = Array(cardA.dropFirst()) + [
             makeItem(objID: 7, stem: "P1000007", wallClock: "20261227_100007")
         ]
-        let r2 = db.reconcileCatalog(liveItems: cardAAfter, scannedSlots: [0], cameraID: "S5")
+        let r2 = db.reconcileCatalog(liveItems: cardAAfter, scannedSlots: [0])
         XCTAssertFalse(r2.differentCardDetected)
         XCTAssertEqual(r2.addedHashes.count, 1)
         XCTAssertEqual(r2.deletedHashes, [cardA[0].assetHash])
@@ -145,69 +145,17 @@ final class LibraryStoreTests: XCTestCase {
         let cardB = (1...5).map { i in
             makeItem(objID: UInt32(i), stem: String(format: "P200000%d", i), wallClock: "20261228_12000\(i)")
         }
-        let r3 = db.reconcileCatalog(liveItems: cardB, scannedSlots: [0], cameraID: "S5")
+        let r3 = db.reconcileCatalog(liveItems: cardB, scannedSlots: [0])
         XCTAssertTrue(r3.differentCardDetected)
         XCTAssertTrue(r3.deletedHashes.isEmpty)
         XCTAssertEqual(db.asset(for: cardA[1].assetHash)?.cameraStatus, .offlineOtherCard)
-    }
-
-    func testReconciliationMigratesRawSidecarDeletionWithoutLosingFavorite() {
-        let pair = makeItem(
-            objID: 1, stem: "P1000500", mediaType: .rawJpeg,
-            jpgSize: 9_000_000, rawSize: 38_000_000, wallClock: "20261227_150000"
-        )
-        _ = db.reconcileCatalog(liveItems: [pair], scannedSlots: [0], cameraID: "S5")
-        _ = db.toggleFavorite(assetHash: pair.assetHash)
-
-        // User deletes only .RW2 on camera -> item turns into JPG-only
-        let jpgOnly = makeItem(
-            objID: 1, stem: "P1000500", mediaType: .jpeg,
-            jpgSize: 9_000_000, rawSize: 0, wallClock: "20261227_150000"
-        )
-        let rec = db.reconcileCatalog(liveItems: [jpgOnly], scannedSlots: [0], cameraID: "S5")
-        XCTAssertTrue(rec.deletedHashes.isEmpty)
-        XCTAssertEqual(rec.hashAliases[jpgOnly.assetHash], pair.assetHash)
-        let migrated = db.asset(for: pair.assetHash)
-        XCTAssertEqual(migrated?.mediaType, .jpeg)
-        XCTAssertEqual(migrated?.rawSize, 0)
-        XCTAssertEqual(migrated?.isFavorited, true)
-        XCTAssertEqual(migrated?.cameraStatus, .presentOnCamera)
-
-        // Disconnect -> reconnect must keep aliasing jpgOnly -> pair.assetHash without duplicating row
-        db.markAllCameraStatusesOffline()
-        let rec2 = db.reconcileCatalog(liveItems: [jpgOnly], scannedSlots: [0], cameraID: "S5")
-        XCTAssertTrue(rec2.addedHashes.isEmpty)
-        XCTAssertEqual(rec2.hashAliases[jpgOnly.assetHash], pair.assetHash)
-        XCTAssertEqual(db.loadAllAssets().count, 1)
-    }
-
-    func testReconciliationSecondaryIndexIgnoresDeletedAndAmbiguousRows() {
-        let old = makeItem(
-            objID: 1, stem: "P1000600", mediaType: .rawJpeg,
-            jpgSize: 7_000_000, rawSize: 30_000_000, wallClock: "20261227_120000"
-        )
-        _ = db.reconcileCatalog(liveItems: [old], scannedSlots: [0], cameraID: "S5")
-        _ = db.toggleFavorite(assetHash: old.assetHash)
-        db.markDeletedOnCamera(assetHash: old.assetHash, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
-
-        // New photo with matching (dir, stem, wallClock, jpgSize) after previous row was deletedOnCamera
-        // MUST NOT hijack old deleted row's favorite/collections.
-        let replacement = makeItem(
-            objID: 2, stem: "P1000600", mediaType: .jpeg,
-            jpgSize: 7_000_000, rawSize: 0, wallClock: "20261227_120000"
-        )
-        let rec = db.reconcileCatalog(liveItems: [replacement], scannedSlots: [0], cameraID: "S5")
-        XCTAssertNil(rec.hashAliases[replacement.assetHash])
-        XCTAssertEqual(rec.addedHashes, [replacement.assetHash])
-        XCTAssertEqual(db.asset(for: replacement.assetHash)?.isFavorited, false)
-        XCTAssertEqual(db.asset(for: old.assetHash)?.isFavorited, true)
     }
 
     func testMarkDownloadedAndDeleteCollectionClearOrphanedQueuedState() {
         let a = makeItem(objID: 1, stem: "P1000701", wallClock: "20261227_130001")
         let b = makeItem(objID: 2, stem: "P1000702", wallClock: "20261227_130002")
         let c = makeItem(objID: 3, stem: "P1000703", wallClock: "20261227_130003")
-        _ = db.reconcileCatalog(liveItems: [a, b, c], scannedSlots: [0], cameraID: "S5")
+        _ = db.reconcileCatalog(liveItems: [a, b, c], scannedSlots: [0])
 
         let col = db.createCollection(title: "Temp")
         db.addAssets([a.assetHash, b.assetHash], toCollection: col.id)
@@ -228,6 +176,104 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(db2.asset(for: c.assetHash)?.vaultCopyState, .queued)
     }
 
+    func testMigratesV1ManualRankNotNullAndKeepsFavoritesWorking() {
+        let v1URL = tempDir.appendingPathComponent("legacy_v1.sqlite")
+        var rawDB: OpaquePointer? = nil
+        XCTAssertEqual(sqlite3_open(v1URL.path, &rawDB), SQLITE_OK)
+        let ddl = """
+            CREATE TABLE assets (
+                asset_hash TEXT PRIMARY KEY,
+                dir_name TEXT NOT NULL,
+                stem TEXT NOT NULL,
+                media_type INTEGER NOT NULL,
+                is_hsp INTEGER NOT NULL DEFAULT 0,
+                jpg_size INTEGER NOT NULL DEFAULT 0,
+                raw_size INTEGER NOT NULL DEFAULT 0,
+                capture_wall_clock TEXT NOT NULL,
+                exif_json BLOB,
+                has_gps INTEGER NOT NULL DEFAULT 0,
+                is_protected INTEGER NOT NULL DEFAULT 0,
+                has_persistent_thumb INTEGER NOT NULL DEFAULT 0,
+                vault_copy_state INTEGER NOT NULL DEFAULT 0,
+                vault_rel_path TEXT,
+                vault_kind INTEGER NOT NULL DEFAULT 0,
+                downloaded_to_photos INTEGER NOT NULL DEFAULT 0,
+                ph_asset_local_id TEXT,
+                camera_status INTEGER NOT NULL DEFAULT 0,
+                last_slot_index INTEGER NOT NULL DEFAULT 0,
+                is_favorited INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE collections (
+                id TEXT PRIMARY KEY,
+                kind INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                cover_asset_hash TEXT,
+                sort_mode INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE collection_items (
+                collection_id TEXT NOT NULL,
+                asset_hash TEXT NOT NULL,
+                manual_rank REAL NOT NULL,
+                added_at REAL NOT NULL,
+                PRIMARY KEY (collection_id, asset_hash)
+            );
+            PRAGMA user_version = 1;
+        """
+        XCTAssertEqual(sqlite3_exec(rawDB, ddl, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        let migrated = LibraryDatabase(url: v1URL)
+        let item = makeItem(objID: 1, stem: "P1000999", wallClock: "20261227_150000")
+        _ = migrated.reconcileCatalog(liveItems: [item], scannedSlots: [0])
+        XCTAssertTrue(migrated.toggleFavorite(assetHash: item.assetHash))
+        XCTAssertTrue(migrated.loadCollectionAssetHashes(collectionID: PhotoCollection.favoritesID, sortMode: .captureDesc).contains(item.assetHash))
+        XCTAssertFalse(migrated.toggleFavorite(assetHash: item.assetHash))
+        XCTAssertFalse(migrated.loadCollectionAssetHashes(collectionID: PhotoCollection.favoritesID, sortMode: .captureDesc).contains(item.assetHash))
+
+        let col = migrated.createCollection(title: "Migrated")
+        migrated.addAssets([item.assetHash], toCollection: col.id)
+        XCTAssertEqual(migrated.loadCollectionAssetHashes(collectionID: col.id, sortMode: .captureDesc), [item.assetHash])
+    }
+
+    func testReconcileMigratesPrimaryKeyWhenSidecarRemoved() {
+        let rawJpg = makeItem(
+            objID: 10,
+            stem: "P1001234",
+            mediaType: .rawJpeg,
+            jpgSize: 4_000_000,
+            rawSize: 28_000_000,
+            wallClock: "20261227_160000"
+        )
+        _ = db.reconcileCatalog(liveItems: [rawJpg], scannedSlots: [0])
+        XCTAssertTrue(db.toggleFavorite(assetHash: rawJpg.assetHash))
+        let col = db.createCollection(title: "Keep")
+        db.addAssets([rawJpg.assetHash], toCollection: col.id)
+        db.markDownloadedToPhotos(assetHash: rawJpg.assetHash, phAssetLocalID: "ph-1234")
+
+        let jpgOnly = makeItem(
+            objID: 10,
+            stem: "P1001234",
+            mediaType: .jpeg,
+            jpgSize: 4_000_000,
+            rawSize: 0,
+            wallClock: "20261227_160000"
+        )
+        XCTAssertNotEqual(rawJpg.assetHash, jpgOnly.assetHash)
+        let r = db.reconcileCatalog(liveItems: [jpgOnly], scannedSlots: [0])
+        XCTAssertTrue(r.addedHashes.isEmpty)
+        XCTAssertTrue(r.deletedHashes.isEmpty)
+        XCTAssertNil(db.asset(for: rawJpg.assetHash))
+        let migrated = db.asset(for: jpgOnly.assetHash)
+        XCTAssertNotNil(migrated)
+        XCTAssertEqual(migrated?.isFavorited, true)
+        XCTAssertEqual(migrated?.downloadedToPhotos, true)
+        XCTAssertEqual(migrated?.rawSize, 0)
+        XCTAssertEqual(db.loadCollectionAssetHashes(collectionID: col.id, sortMode: .captureDesc), [jpgOnly.assetHash])
+        XCTAssertEqual(db.loadCollectionAssetHashes(collectionID: PhotoCollection.favoritesID, sortMode: .captureDesc), [jpgOnly.assetHash])
+    }
+
     func testThumbClearAndOrphanPruneProtectLocalAndCollectedAssets() {
         let camOnly = makeItem(objID: 1, stem: "P1000801", wallClock: "20261227_140001")
         let downloaded = makeItem(objID: 2, stem: "P1000802", wallClock: "20261227_140002")
@@ -235,7 +281,7 @@ final class LibraryStoreTests: XCTestCase {
         let inCol = makeItem(objID: 4, stem: "P1000804", wallClock: "20261227_140004")
         let deletedOrphan = makeItem(objID: 5, stem: "P1000805", wallClock: "20261227_140005")
         let items = [camOnly, downloaded, favorited, inCol, deletedOrphan]
-        _ = db.reconcileCatalog(liveItems: items, scannedSlots: [0], cameraID: "S5")
+        _ = db.reconcileCatalog(liveItems: items, scannedSlots: [0])
         for it in items {
             db.markPersistentThumb(assetHash: it.assetHash, hasThumb: true)
         }
@@ -329,13 +375,10 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(rtCG.width, 1620)
         XCTAssertEqual(rtCG.height, 1080)
 
-        if encoded.isHEIC {
-            XCTAssertGreaterThanOrEqual(encoded.data.count, 16)
-            let boxType = String(decoding: encoded.data[4..<8], as: UTF8.self)
-            XCTAssertEqual(boxType, "ftyp")
-            let headerPrefix = String(decoding: encoded.data[8..<min(encoded.data.count, 32)], as: UTF8.self)
-            XCTAssertTrue(headerPrefix.contains("heic") || headerPrefix.contains("mif1"))
-        }
+        let boxType = String(decoding: encoded.data[4..<8], as: UTF8.self)
+        XCTAssertEqual(boxType, "ftyp")
+        let headerPrefix = String(decoding: encoded.data[8..<min(encoded.data.count, 32)], as: UTF8.self)
+        XCTAssertTrue(headerPrefix.contains("heic") || headerPrefix.contains("mif1"))
     }
 
     func testLocalMediaVaultTwoTierHDThumbnailReplacement() throws {
@@ -365,7 +408,7 @@ final class LibraryStoreTests: XCTestCase {
         let hiJPEG = try XCTUnwrap(hiImg.jpegData(compressionQuality: 0.85))
         let hiEncoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: hiJPEG))
 
-        vault.storePersistentHDThumb(data: hiEncoded.data, isHEIC: hiEncoded.isHEIC, for: hash, sync: true)
+        vault.storePersistentHDThumb(data: hiEncoded.data, for: hash, sync: true)
         XCTAssertTrue(vault.hasPersistentThumb(for: hash))
         XCTAssertTrue(vault.hasPersistentHDThumb(for: hash))
         XCTAssertFalse(FileManager.default.fileExists(atPath: vault.persistentThumbURL(for: hash).path))
@@ -380,6 +423,9 @@ final class LibraryStoreTests: XCTestCase {
         vault.storePersistentThumb(data: lowData, for: hash, sync: true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: vault.persistentThumbURL(for: hash).path))
         XCTAssertTrue(vault.hasPersistentHDThumb(for: hash))
+
+        // Path traversal guard: vaultOriginalExists maps to originals/foo.jpg which does not exist.
+        XCTAssertFalse(vault.vaultOriginalExists(relPath: "../thumbs/foo.jpg"))
 
         // Cleanup removes all tiers
         vault.deletePersistentThumb(for: hash, sync: true)
@@ -501,7 +547,7 @@ final class LibraryStoreTests: XCTestCase {
         let vaultDir = tempDir.appendingPathComponent("vault_lru", isDirectory: true)
         let vault = LocalMediaVault(rootURL: vaultDir)
         let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpegData))
-        vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: testKey, sync: true)
+        vault.storePersistentHDThumb(data: encoded.data, for: testKey, sync: true)
         cache.flushIOForTesting()
 
         XCTAssertEqual(cache.inMemoryJPEG(for: testKey), jpegData)
@@ -517,7 +563,7 @@ final class LibraryStoreTests: XCTestCase {
         let vaulted = makeItem(objID: 3, stem: "P1000903", wallClock: "20261227_160003")
         let fav = makeItem(objID: 4, stem: "P1000904", wallClock: "20261227_160004")
         let inCol = makeItem(objID: 5, stem: "P1000905", wallClock: "20261227_160005")
-        _ = db.reconcileCatalog(liveItems: [plain, downloaded, vaulted, fav, inCol], scannedSlots: [0], cameraID: "S5")
+        _ = db.reconcileCatalog(liveItems: [plain, downloaded, vaulted, fav, inCol], scannedSlots: [0])
 
         db.markDownloadedToPhotos(assetHash: downloaded.assetHash, phAssetLocalID: "ph-keep")
         db.updateVaultCopyState(assetHash: vaulted.assetHash, state: .ready, relPath: "originals/keep.JPG", kind: .jpg)
@@ -553,10 +599,10 @@ final class LibraryStoreTests: XCTestCase {
 
         cache.storeInMemoryJPEG(jpgData, for: key)
         cache.cacheDecodedThumbnail(img, for: key)
-        cache.storePreviewEncoded(encoded.data, isHEIC: encoded.isHEIC, decodedImage: img, for: key)
+        cache.storePreviewEncoded(encoded.data, decodedImage: img, for: key)
         cache.flushIOForTesting()
         vault.storePersistentThumb(data: jpgData, for: key, sync: true)
-        vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: key, sync: true)
+        vault.storePersistentHDThumb(data: encoded.data, for: key, sync: true)
 
         cache.removePreview(for: key)
         cache.removeThumbnail(for: key)
@@ -570,43 +616,10 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(vault.hasPersistentHDThumb(for: key))
     }
 
-    func testCopyPersistentHDThumbToPinnedPreviewReusesExistingHEIC() throws {
-        let vaultDir = tempDir.appendingPathComponent("vault_copy_hd", isDirectory: true)
-        let vault = LocalMediaVault(rootURL: vaultDir)
-        let hash = "abcdef0123456789abcdef0123456789"
-
-        XCTAssertFalse(vault.copyPersistentHDThumbToPinnedPreview(for: hash, sync: true))
-        XCTAssertNil(vault.pinnedPreviewExistingURL(for: hash))
-
-        let fmt = UIGraphicsImageRendererFormat()
-        fmt.scale = 1.0
-        let img = UIGraphicsImageRenderer(size: CGSize(width: 1620, height: 1080), format: fmt).image { ctx in
-            UIColor.systemPurple.setFill()
-            ctx.fill(CGRect(x: 0, y: 0, width: 1620, height: 1080))
-        }
-        let jpg = try XCTUnwrap(img.jpegData(compressionQuality: 0.8))
-        let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpg))
-        // Seed an alternate extension pinned preview first and ensure atomic overwrite cleans it up.
-        vault.storePinnedPreview(data: jpg, isHEIC: !encoded.isHEIC, for: hash)
-        vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: hash, sync: true)
-
-        XCTAssertTrue(vault.copyPersistentHDThumbToPinnedPreview(for: hash, sync: true))
-        let pinnedURL = try XCTUnwrap(vault.pinnedPreviewExistingURL(for: hash))
-        let copiedData = try Data(contentsOf: pinnedURL)
-        XCTAssertEqual(copiedData, encoded.data)
-        XCTAssertEqual(pinnedURL.pathExtension.lowercased(), encoded.isHEIC ? "heic" : "jpg")
-        if encoded.isHEIC {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: vault.pinnedPreviewURL(for: hash).path))
-        }
-
-        // Path traversal guard: vaultOriginalExists/vaultOriginalURL must reject escaping originalsDir.
-        XCTAssertFalse(vault.vaultOriginalExists(relPath: "../thumbs/foo.jpg"))
-    }
-
     @MainActor
     func testIsCacheableFullJPEGValidatesKindAndSize() {
         let item = makeItem(objID: 10, stem: "P1000910", wallClock: "20261227_170001")
-        _ = db.reconcileCatalog(liveItems: [item], scannedSlots: [0], cameraID: "S5")
+        _ = db.reconcileCatalog(liveItems: [item], scannedSlots: [0])
         let asset = db.asset(for: item.assetHash)!
         var fullData = Data([0xFF, 0xD8, 0xFF, 0xE0])
         fullData.append(Data(repeating: 0xAA, count: Int(asset.jpgSize) - 4))
@@ -637,9 +650,6 @@ final class LibraryStoreTests: XCTestCase {
     }
 
     func testHDRGainMapHEICEncodeAndDecodeRoundTrip() throws {
-        guard #available(iOS 18.0, *) else {
-            throw XCTSkip("ISO 21496-1 Gain Map encoding requires iOS 18+")
-        }
         let width = 640
         let height = 480
         let cs = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))

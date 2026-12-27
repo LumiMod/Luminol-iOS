@@ -50,7 +50,6 @@ enum GalleryProtocol {
         case meta       = 0x84
         case assetMeta  = 0x85
         case chunkDone  = 0x86
-        case tcpChunk   = 0x87
         case perf       = 0x88
         case pong       = 0x89
         case delete     = 0x8A
@@ -118,7 +117,6 @@ enum GalleryProtocol {
         let rawValue: UInt32
         static let useBUDP      = ClientFlags(rawValue: 1 << 0)
         static let reqHighSpeed = ClientFlags(rawValue: 1 << 1)
-        static let enterStandby = ClientFlags(rawValue: 1 << 2)
     }
 
     struct Capabilities: OptionSet {
@@ -165,15 +163,6 @@ enum GalleryProtocol {
         }
         var isHighSpeed: Bool {
             (capabilities & Capabilities.highSpeed.rawValue) != 0
-        }
-        var supportsDelete: Bool {
-            (capabilities & Capabilities.delete.rawValue) != 0
-        }
-        var supportsLiveSync: Bool {
-            (capabilities & Capabilities.liveSync.rawValue) != 0
-        }
-        var supportsStandby: Bool {
-            (capabilities & Capabilities.standby.rawValue) != 0
         }
     }
 

@@ -97,7 +97,7 @@ struct GalleryTabView: View {
                             }
                         }
                 }
-                .onChange(of: store.connectionState) { state in
+                .onChange(of: store.connectionState) { _, state in
                     if state.isConnected { showConnectSheet = false }
                 }
             }
@@ -113,33 +113,35 @@ struct GalleryTabView: View {
             }
             .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
                 guard !store.isDeletingFromCamera else { return }
+                let effSlot: GallerySlotFilter = (store.viewMode == .allPhotos) ? store.slotFilter : .all
                 Task {
-                    let deleted = await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang)
+                    let deleted = await store.deleteFromCamera(assets: toDelete, mask: .all, slotFilter: effSlot, lang: lang)
                     if !deleted.isEmpty {
                         isSelecting = false
                         selectedHashes.removeAll()
                     }
                 }
             }
-            .onChange(of: store.viewMode) { _ in
+            .onChange(of: store.viewMode) {
                 isSelecting = false
                 selectedHashes.removeAll()
                 scrubFrameStore.frames.removeAll(keepingCapacity: false)
             }
-            .onChange(of: store.slotFilter) { _ in
+            .onChange(of: store.slotFilter) {
                 let visible = Set(activeGridAssets.map(\.assetHash))
                 selectedHashes.formIntersection(visible)
             }
-            .onChange(of: store.downloadedFilter) { _ in
+            .onChange(of: store.downloadedFilter) {
                 let visible = Set(activeGridAssets.map(\.assetHash))
                 selectedHashes.formIntersection(visible)
             }
-            .onChange(of: isSelecting) { selecting in
+            .onChange(of: isSelecting) { _, selecting in
                 if !selecting {
                     scrubFrameStore.frames.removeAll(keepingCapacity: false)
                 }
             }
-            .onChange(of: activeGridAssets.map(\.assetHash)) { visibleIDs in
+            .onChange(of: store.catalogVersion) {
+                let visibleIDs = activeGridAssets.map(\.assetHash)
                 if !selectedHashes.isEmpty {
                     selectedHashes.formIntersection(Set(visibleIDs))
                 }
@@ -192,53 +194,17 @@ struct GalleryTabView: View {
         if isSelecting && store.viewMode != .collections {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button {
-                        store.downloadAndSave(assets: selectedAssets, format: .jpg, lang: lang)
-                        isSelecting = false
-                        selectedHashes.removeAll()
-                    } label: {
-                        Label(lang.t("Download JPG", "下载 JPG"), systemImage: "arrow.down.circle")
-                    }
-                    if selectedAssets.contains(where: { $0.mediaType == .rawJpeg }) {
-                        Button {
-                            store.downloadAndSave(assets: selectedAssets, format: .jpgAndRaw, lang: lang)
+                    BatchSelectionMenuContent(
+                        store: store,
+                        selectedAssets: selectedAssets,
+                        lang: lang,
+                        onAddToCollection: { collectionSheetAssets = selectedAssets },
+                        onRequestDelete: { pendingDeleteAssets = $0 },
+                        onClearSelection: {
                             isSelecting = false
                             selectedHashes.removeAll()
-                        } label: {
-                            Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
                         }
-                    }
-                    if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
-                        Button {
-                            store.downloadAndSave(assets: selectedAssets, format: .rawOnly, lang: lang)
-                            isSelecting = false
-                            selectedHashes.removeAll()
-                        } label: {
-                            Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
-                        }
-                    }
-                    Divider()
-                    Button {
-                        store.addAssets(selectedAssets, toCollection: PhotoCollection.favoritesID, lang: lang)
-                        isSelecting = false
-                        selectedHashes.removeAll()
-                    } label: {
-                        Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart")
-                    }
-                    Button {
-                        collectionSheetAssets = selectedAssets
-                    } label: {
-                        Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
-                    }
-                    if store.connectionState.isConnected && store.cameraSupportsDelete &&
-                        selectedAssets.contains(where: { store.isAssetLiveOnCamera($0.assetHash) }) {
-                        Divider()
-                        Button(role: .destructive) {
-                            pendingDeleteAssets = selectedAssets.filter { store.isAssetLiveOnCamera($0.assetHash) }
-                        } label: {
-                            Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
-                        }
-                    }
+                    )
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -276,19 +242,17 @@ struct GalleryTabView: View {
                             } label: {
                                 Label(lang.t("Refresh Photos", "刷新照片列表"), systemImage: "arrow.clockwise")
                             }
-                            if store.cameraSupportsStandby {
-                                Button {
-                                    store.toggleCameraStandby(lang: lang)
-                                } label: {
-                                    Label(
-                                        store.cameraInStandby
-                                            ? lang.t("Wake Camera Screen & Sensor", "唤醒相机屏幕与传感器")
-                                            : lang.t("Sleep Camera Screen & Sensor", "休眠相机屏幕与传感器"),
-                                        systemImage: store.cameraInStandby ? "sun.max" : "moon.zzz"
-                                    )
-                                }
-                                .disabled(store.isTogglingStandby)
+                            Button {
+                                store.toggleCameraStandby(lang: lang)
+                            } label: {
+                                Label(
+                                    store.cameraInStandby
+                                        ? lang.t("Wake Camera Screen & Sensor", "唤醒相机屏幕与传感器")
+                                        : lang.t("Sleep Camera Screen & Sensor", "休眠相机屏幕与传感器"),
+                                    systemImage: store.cameraInStandby ? "sun.max" : "moon.zzz"
+                                )
                             }
+                            .disabled(store.isTogglingStandby)
                             Divider()
                             if bleManager.phase.isConnected {
                                 let isSTA = (bleManager.cameraWifiStatus?.state == .staReady)
@@ -449,7 +413,13 @@ struct GalleryTabView: View {
                                         }
                                     }
                                     .conditionalContextMenu(enabled: !isSelecting) {
-                                        gridContextMenu(for: asset)
+                                        AssetContextMenuContent(
+                                            store: store,
+                                            asset: asset,
+                                            lang: lang,
+                                            onAddToCollection: { collectionSheetAssets = [asset] },
+                                            onRequestDelete: { pendingDeleteAssets = [$0] }
+                                        )
                                     }
                                 }
                             } header: {
@@ -484,61 +454,6 @@ struct GalleryTabView: View {
                         await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang)
                     }
                 }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func gridContextMenu(for asset: LibraryAsset) -> some View {
-        Button {
-            _ = store.toggleFavorite(for: asset)
-        } label: {
-            Label(
-                asset.isFavorited ? lang.t("Unfavorite", "取消收藏") : lang.t("Favorite", "收藏"),
-                systemImage: asset.isFavorited ? "heart.slash" : "heart"
-            )
-        }
-
-        Button {
-            // P2-12: Pass explicit asset array instead of mutating selectedHashes.
-            collectionSheetAssets = [asset]
-        } label: {
-            Label(lang.t("Add to Collection...", "添加到收藏集..."), systemImage: "folder.badge.plus")
-        }
-
-        Divider()
-
-        // Default 1-tap JPG Download (no confirmation prompt!)
-        Button {
-            store.downloadAndSave(assets: [asset], format: .jpg, lang: lang)
-        } label: {
-            Label(
-                asset.mediaType.isVideo ? lang.t("Download Video", "下载视频") : lang.t("Download JPG", "下载 JPG"),
-                systemImage: "arrow.down.circle"
-            )
-        }
-
-        if asset.mediaType == .rawJpeg {
-            Button {
-                store.downloadAndSave(assets: [asset], format: .jpgAndRaw, lang: lang)
-            } label: {
-                Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
-            }
-        }
-        if asset.mediaType.hasRAW {
-            Button {
-                store.downloadAndSave(assets: [asset], format: .rawOnly, lang: lang)
-            } label: {
-                Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
-            }
-        }
-
-        if store.connectionState.isConnected && store.cameraSupportsDelete && store.isAssetLiveOnCamera(asset.assetHash) {
-            Divider()
-            Button(role: .destructive) {
-                pendingDeleteAssets = [asset]
-            } label: {
-                Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
             }
         }
     }
@@ -649,6 +564,33 @@ private struct ConnectCameraListView: View {
                 ))
             }
 
+            if store.isOnCameraAPSubnet && !store.connectionState.isConnected {
+                Section {
+                    Button {
+                        store.connect(to: GalleryProtocol.defaultAPHost, port: GalleryProtocol.defaultTCPPort)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "wifi")
+                                .foregroundStyle(.white)
+                            Text(lang.t("Connect to Camera Album", "连接相机相册"))
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text(GalleryProtocol.defaultAPHost)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(Color.accentColor)
+                } footer: {
+                    Text(lang.t(
+                        "Your iPhone is connected to the camera hotspot.",
+                        "检测到手机已连接相机热点，可直接连接相册。"
+                    ))
+                }
+            }
+
             if !store.discoveredCameras.isEmpty {
                 Section(lang.t("Nearby Cameras", "附近的相机")) {
                     ForEach(store.discoveredCameras) { cam in
@@ -691,9 +633,21 @@ private struct ConnectCameraListView: View {
                 }
             } else if case .failed(let msg) = store.connectionState {
                 Section {
-                    Label(msg, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(msg, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Button {
+                            let target = store.isOnCameraAPSubnet ? GalleryProtocol.defaultAPHost : store.manualHost
+                            store.connect(to: target.isEmpty ? GalleryProtocol.defaultAPHost : target, port: GalleryProtocol.defaultTCPPort)
+                        } label: {
+                            Label(lang.t("Retry Connection", "重试连接"), systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -716,7 +670,7 @@ private struct WifiHotspotFallbackView: View {
     let message: String
     let status: GeotagProtocol.CameraWifiStatus?
     let lang: AppLanguage
-    let onRetry: (() -> Void)?
+    var onRetry: (() -> Void)? = nil
 
     @State private var copiedPSK = false
 
@@ -730,11 +684,16 @@ private struct WifiHotspotFallbackView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                 Spacer(minLength: 4)
-                if let onRetry {
-                    Button(lang.t("Retry", "重试"), action: onRetry)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+            }
+            if let onRetry {
+                Button {
+                    onRetry()
+                } label: {
+                    Label(lang.t("Retry Connection", "重试连接"), systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.medium))
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
             if let st = status, st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -823,7 +782,7 @@ struct CameraWifiControlRows: View {
             }
             if !galleryStore.connectionState.isConnected {
                 Button {
-                    bleManager.joinActiveCameraHotspot()
+                    bleManager.enableCameraWifiAndConnect(reuseExisting: true)
                 } label: {
                     HStack {
                         Spacer(minLength: 0)
@@ -871,7 +830,13 @@ struct CameraWifiControlRows: View {
                 message: msg,
                 status: status,
                 lang: lang,
-                onRetry: nil
+                onRetry: {
+                    if galleryStore.isOnCameraAPSubnet {
+                        galleryStore.connect(to: GalleryProtocol.defaultAPHost, port: GalleryProtocol.defaultTCPPort)
+                    } else if bleManager.phase.isConnected {
+                        bleManager.enableCameraWifiAndConnect(reuseExisting: true)
+                    }
+                }
             )
             .padding(.vertical, 2)
         }

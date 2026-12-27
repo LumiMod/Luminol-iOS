@@ -8,7 +8,7 @@ struct LibraryGridCell: View, Equatable {
     let isCopyingToVault: Bool
     let isSelecting: Bool
     let isSelected: Bool
-    var fixedSize: CGFloat? = nil
+    let fixedSize: CGFloat
 
     static func == (lhs: LibraryGridCell, rhs: LibraryGridCell) -> Bool {
         lhs.asset == rhs.asset
@@ -21,17 +21,9 @@ struct LibraryGridCell: View, Equatable {
     }
 
     var body: some View {
-        if let size = fixedSize {
-            cellContent(side: size)
-                .frame(width: size, height: size)
-                .clipped()
-        } else {
-            GeometryReader { geo in
-                cellContent(side: geo.size.width)
-            }
-            .aspectRatio(1, contentMode: .fit)
+        cellContent(side: fixedSize)
+            .frame(width: fixedSize, height: fixedSize)
             .clipped()
-        }
     }
 
     @ViewBuilder
@@ -486,7 +478,7 @@ struct CollectionsView: View {
             }
             .frame(width: 72, height: 72)
             .clipShape(RoundedRectangle(cornerRadius: 12))
-            .onAppear {
+            .task(id: coverHash) {
                 if let h = coverHash, let a = store.asset(for: h) {
                     store.requestThumbnailIfNeeded(for: a)
                 }
@@ -539,7 +531,7 @@ struct CollectionsView: View {
             }
             .aspectRatio(1, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 12))
-            .onAppear {
+            .task(id: coverHash) {
                 if let h = coverHash, let a = store.asset(for: h) {
                     store.requestThumbnailIfNeeded(for: a)
                 }
@@ -577,6 +569,146 @@ struct CollectionsView: View {
     }
 }
 
+/// Shared multi-select action menu items used by `GalleryTabView` and `CollectionDetailView`.
+struct BatchSelectionMenuContent: View {
+    @ObservedObject var store: GalleryStore
+    let selectedAssets: [LibraryAsset]
+    let lang: AppLanguage
+    var removalCollectionID: String? = nil
+    let onAddToCollection: () -> Void
+    let onRequestDelete: ([LibraryAsset]) -> Void
+    let onClearSelection: () -> Void
+
+    var body: some View {
+        Button {
+            store.downloadAndSave(assets: selectedAssets, format: .jpg, lang: lang)
+            onClearSelection()
+        } label: {
+            Label(lang.t("Download JPG", "下载 JPG"), systemImage: "arrow.down.circle")
+        }
+        if selectedAssets.contains(where: { $0.mediaType == .rawJpeg }) {
+            Button {
+                store.downloadAndSave(assets: selectedAssets, format: .jpgAndRaw, lang: lang)
+                onClearSelection()
+            } label: {
+                Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
+            }
+        }
+        if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
+            Button {
+                store.downloadAndSave(assets: selectedAssets, format: .rawOnly, lang: lang)
+                onClearSelection()
+            } label: {
+                Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
+            }
+        }
+        Divider()
+        Button {
+            store.addAssets(selectedAssets, toCollection: PhotoCollection.favoritesID, lang: lang)
+            onClearSelection()
+        } label: {
+            Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart")
+        }
+        Button(action: onAddToCollection) {
+            Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
+        }
+        if let colID = removalCollectionID {
+            Divider()
+            Button(role: .destructive) {
+                store.removeAssets(selectedAssets.map(\.assetHash), fromCollection: colID)
+                onClearSelection()
+            } label: {
+                Label(lang.t("Remove from Collection", "移出此收藏集"), systemImage: "minus.circle")
+            }
+        }
+        if store.connectionState.isConnected &&
+            selectedAssets.contains(where: { store.isAssetLiveOnCamera($0.assetHash) }) {
+            Divider()
+            Button(role: .destructive) {
+                onRequestDelete(selectedAssets.filter { store.isAssetLiveOnCamera($0.assetHash) })
+            } label: {
+                Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
+            }
+        }
+    }
+}
+
+/// Shared single-cell context menu items used by `GalleryTabView` and `CollectionDetailView`.
+struct AssetContextMenuContent: View {
+    @ObservedObject var store: GalleryStore
+    let asset: LibraryAsset
+    let lang: AppLanguage
+    var collection: PhotoCollection? = nil
+    var onAddToCollection: (() -> Void)? = nil
+    let onRequestDelete: (LibraryAsset) -> Void
+
+    var body: some View {
+        Button {
+            _ = store.toggleFavorite(for: asset)
+        } label: {
+            Label(
+                asset.isFavorited ? lang.t("Unfavorite", "取消收藏") : lang.t("Favorite", "收藏"),
+                systemImage: asset.isFavorited ? "heart.slash" : "heart"
+            )
+        }
+
+        if let onAddToCollection {
+            Button(action: onAddToCollection) {
+                Label(lang.t("Add to Collection...", "添加到收藏集..."), systemImage: "folder.badge.plus")
+            }
+        }
+
+        Divider()
+
+        Button {
+            store.downloadAndSave(assets: [asset], format: .jpg, lang: lang)
+        } label: {
+            Label(
+                asset.mediaType.isVideo ? lang.t("Download Video", "下载视频") : lang.t("Download JPG", "下载 JPG"),
+                systemImage: "arrow.down.circle"
+            )
+        }
+
+        if asset.mediaType == .rawJpeg {
+            Button {
+                store.downloadAndSave(assets: [asset], format: .jpgAndRaw, lang: lang)
+            } label: {
+                Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
+            }
+        }
+        if asset.mediaType.hasRAW {
+            Button {
+                store.downloadAndSave(assets: [asset], format: .rawOnly, lang: lang)
+            } label: {
+                Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
+            }
+        }
+
+        if let col = collection {
+            Divider()
+            Button {
+                store.setCollectionCover(id: col.id, assetHash: asset.assetHash)
+            } label: {
+                Label(lang.t("Set as Cover", "设为封面"), systemImage: "photo.badge.checkmark")
+            }
+            Button(role: .destructive) {
+                store.removeAssets([asset.assetHash], fromCollection: col.id)
+            } label: {
+                Label(lang.t("Remove from Collection", "从收藏集移除"), systemImage: "minus.circle")
+            }
+        }
+
+        if store.connectionState.isConnected && store.isAssetLiveOnCamera(asset.assetHash) {
+            Divider()
+            Button(role: .destructive) {
+                onRequestDelete(asset)
+            } label: {
+                Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
+            }
+        }
+    }
+}
+
 /// Sheet letting the user add 1 or multiple assets to Favorites or any custom collection.
 struct AddToCollectionSheet: View {
     @ObservedObject var store: GalleryStore
@@ -600,6 +732,7 @@ struct AddToCollectionSheet: View {
                 }
 
                 Section(lang.t("Choose Collection", "选择收藏集")) {
+                    let memberSet: Set<String> = assets.count == 1 ? store.collectionIDs(for: assets[0].assetHash) : []
                     ForEach(store.collections) { col in
                         Button {
                             store.addAssets(assets, toCollection: col.id, lang: lang)
@@ -618,8 +751,7 @@ struct AddToCollectionSheet: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if assets.count == 1,
-                                   store.collectionIDs(for: assets[0].assetHash).contains(col.id) {
+                                if memberSet.contains(col.id) {
                                     Image(systemName: "checkmark")
                                         .foregroundStyle(.green)
                                 }
