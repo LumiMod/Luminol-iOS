@@ -55,6 +55,13 @@ struct PhotoViewerView: View {
         return store.connectionState.isConnected && store.cameraSupportsDelete && store.isAssetLiveOnCamera(a.assetHash)
     }
 
+    private func isCurrentImageHDR(for assetHash: String) -> Bool {
+        if #available(iOS 17.0, *) {
+            return store.previewImages[assetHash]?.isHighDynamicRange == true
+        }
+        return false
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -241,6 +248,15 @@ struct PhotoViewerView: View {
                                 .padding(.vertical, 2)
                                 .background(Color.orange.opacity(0.85))
                                 .foregroundStyle(.black)
+                                .clipShape(Capsule())
+                        }
+                        if isCurrentImageHDR(for: a.assetHash) {
+                            Text("HDR")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.24))
+                                .foregroundStyle(.white)
                                 .clipShape(Capsule())
                         }
                         if a.isProtected && store.isAssetLiveOnCamera(a.assetHash) {
@@ -725,6 +741,9 @@ private final class ZoomablePhotoPageController: UIViewController, UIScrollViewD
         imageView.contentMode = .scaleAspectFit
         imageView.frame = scrollView.bounds
         imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if #available(iOS 17.0, *) {
+            imageView.preferredImageDynamicRange = .high
+        }
         scrollView.addSubview(imageView)
 
         spinner.color = .white

@@ -227,6 +227,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private var wifiWorkflowTask: Task<Void, Never>?
     private var wifiProbeTask: Task<Void, Never>?
     private var wifiWorkflowGen: UInt64 = 0
+    private var autoRejoinAttemptedSSID: String?
 
     private var latestLocation: CLLocation?
     private var blePowerMode: SyncPowerMode = .eco
@@ -519,6 +520,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 self.wifiProbeState = .disconnected
                 self.cameraWifiStatus = nil
                 self.lastJoinedHotspotSSID = nil
+                self.autoRejoinAttemptedSSID = nil
                 self.wifiJoinPhase = .idle
                 self.isFallbackScanActive = false
                 self.isNotifySubscribed = false
@@ -630,8 +632,9 @@ final class BLEGeotagManager: NSObject, ObservableObject {
 
     /// Actively probe the camera over BLE right after connect (never relying on iOS GATT cache).
     /// Sends `QUERY` via `7C4E0005` (or `"WF"` tunnel on `7C4E0003`) and confirms capability on live reply.
-    func probeCameraWifiCapability() {
+    func probeCameraWifiCapability(silent: Bool = false) {
         DispatchQueue.main.async {
+            guard !self.wifiJoinPhase.isBusy else { return }
             self.wifiProbeTask?.cancel()
             guard self.phase.isConnected else {
                 self.wifiProbeState = .disconnected
@@ -645,10 +648,11 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 let res = await self.sendAndWaitForWifiStatus(
                     op: .query,
                     flags: [],
+                    seqOverride: silent ? 0 : nil,
                     timeoutSeconds: 3.5,
                     pollDelays: [1.2, 2.4]
                 ) { st, seq in
-                    st.lastSeq == seq || st.protoVersion == GeotagProtocol.wifiProtoVersion
+                    (seq != 0 && st.lastSeq == seq) || st.protoVersion == GeotagProtocol.wifiProtoVersion
                 }
                 guard !Task.isCancelled else { return }
                 if case .received = res {
@@ -666,6 +670,96 @@ final class BLEGeotagManager: NSObject, ObservableObject {
 
     func queryCameraWifiStatus() {
         probeCameraWifiCapability()
+    }
+
+    /// Called by `GalleryStore` when app returns to foreground.
+    func handleAppWillEnterForeground() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            if let p = self.activePeripheral, p.state == .connected {
+                p.readRSSI()
+                self.probeCameraWifiCapability(silent: true)
+            } else if self.centralManager.state == .poweredOn,
+                      self.bleAutoReconnect,
+                      self.bleSavedCameraID != nil,
+                      self.activePeripheral?.state != .connecting {
+                self.armPendingReconnect(allowFallbackScan: true)
+            }
+        }
+    }
+
+    /// Called by `GalleryStore` when iOS Wi-Fi interface IPv4s change.
+    @MainActor
+    func handleSystemWifiChanged(wifiIPs: Set<UInt32>) {
+        guard phase.isConnected, !wifiJoinPhase.isBusy, let st = cameraWifiStatus else { return }
+        if st.state == .staReady, !st.ipAddress.isEmpty,
+           st.flags.contains(.galiosLoaded), st.flags.contains(.galiosRunning) {
+            let port = st.tcpPort != 0 ? st.tcpPort : GalleryProtocol.defaultTCPPort
+            GalleryStore.shared.autoConnectIfReachable(host: st.ipAddress, port: port, isCameraAP: false)
+        } else if st.state == .apReady, GalleryClient.isAnyIPv4InCameraAPSubnet(wifiIPs) {
+            let host = st.ipAddress.isEmpty ? GalleryProtocol.defaultAPHost : st.ipAddress
+            let port = st.tcpPort != 0 ? st.tcpPort : GalleryProtocol.defaultTCPPort
+            GalleryStore.shared.autoConnectIfReachable(host: host, port: port, isCameraAP: true)
+        }
+    }
+
+    /// Fast rejoin to an already-active camera hotspot without restarting camera `hostapd`.
+    @MainActor
+    func joinActiveCameraHotspot() {
+        guard !wifiJoinPhase.isBusy else { return }
+        let lang = appLanguage
+        let targetBand = preferredHotspotBand
+        guard phase.isConnected else {
+            wifiJoinPhase = .failed(lang.t(
+                "Connect your camera over Bluetooth first.",
+                "请先通过蓝牙连接相机。"
+            ))
+            return
+        }
+        wifiWorkflowTask?.cancel()
+        wifiWorkflowGen &+= 1
+        let gen = wifiWorkflowGen
+        wifiJoinPhase = .requestingCamera(bandGHz: targetBand)
+        wifiWorkflowTask = Task { [weak self] in
+            guard let self else { return }
+            let res = await self.sendAndWaitForWifiStatus(
+                op: .query,
+                flags: [],
+                timeoutSeconds: 4.0,
+                pollDelays: [1.5]
+            ) { st, seq in
+                st.lastSeq == seq || st.protoVersion == GeotagProtocol.wifiProtoVersion
+            }
+            guard !Task.isCancelled else { return }
+            if case .received(let st) = res,
+               st.state == .apReady,
+               Int(st.bandGHz) == targetBand,
+               !st.ssid.isEmpty,
+               !st.psk.isEmpty {
+                await self.continueEnableCameraWifiFlow(status: st, gen: gen, lang: lang)
+            } else {
+                await MainActor.run {
+                    if let cur = self.cameraWifiStatus, cur.state == .apReady, Int(cur.bandGHz) != targetBand,
+                       GalleryStore.shared.connectionState != .disconnected {
+                        GalleryStore.shared.disconnect(userInitiated: false)
+                    }
+                }
+                await self.runEnableCameraWifiFlow(band: targetBand, gen: gen, lang: lang)
+            }
+        }
+    }
+
+    @MainActor
+    private func startRejoinExistingHotspot(status st: GeotagProtocol.CameraWifiStatus) {
+        guard !wifiJoinPhase.isBusy else { return }
+        wifiWorkflowTask?.cancel()
+        wifiWorkflowGen &+= 1
+        let gen = wifiWorkflowGen
+        let lang = appLanguage
+        wifiJoinPhase = .joiningHotspot(ssid: st.ssid)
+        wifiWorkflowTask = Task { [weak self] in
+            await self?.continueEnableCameraWifiFlow(status: st, gen: gen, lang: lang)
+        }
     }
 
     /// Clear any stale failure banner & scrub cached AP PSK once the album connects (auto or manual).
@@ -761,6 +855,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             await MainActor.run {
                 guard self.wifiWorkflowGen == gen else { return }
                 self.lastJoinedHotspotSSID = nil
+                self.autoRejoinAttemptedSSID = nil
                 self.wifiJoinPhase = .idle
             }
         }
@@ -973,6 +1068,20 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         }
     }
 
+    private final class CancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
+        }
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     private enum WifiCommandWaitResult {
         case sendFailed
         case timedOut
@@ -984,11 +1093,13 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private func sendAndWaitForWifiStatus(
         op: GeotagProtocol.WifiControlOp,
         flags: GeotagProtocol.WifiControlCmdFlags,
+        seqOverride: UInt8? = nil,
         timeoutSeconds: Double,
         pollDelays: [Double],
         predicate: @escaping (GeotagProtocol.CameraWifiStatus, UInt8) -> Bool
     ) async -> WifiCommandWaitResult {
         let waiterID = UUID()
+        let cancelBox = CancelBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 bleQueue.async { [weak self] in
@@ -996,7 +1107,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                         cont.resume(returning: .sendFailed)
                         return
                     }
-                    if Task.isCancelled {
+                    if cancelBox.isCancelled {
                         cont.resume(returning: .timedOut)
                         return
                     }
@@ -1022,11 +1133,17 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                         cont.resume(returning: .sendFailed)
                         return
                     }
-                    var nextSeq = self.wifiCmdSeq &+ 1
-                    if nextSeq == 0 { nextSeq = 1 }
+                    let nextSeq: UInt8
+                    if let ov = seqOverride {
+                        nextSeq = ov
+                    } else {
+                        var s = self.wifiCmdSeq &+ 1
+                        if s == 0 { s = 1 }
+                        nextSeq = s
+                    }
                     self.wifiWaiters[waiterID] = (predicate: { predicate($0, nextSeq) }, resume: finish)
 
-                    guard self.writeWifiCommandLocked(op: op, flags: flags) != nil else {
+                    guard self.writeWifiCommandLocked(op: op, flags: flags, seqOverride: seqOverride) != nil else {
                         self.wifiWaiters.removeValue(forKey: waiterID)
                         cont.resume(returning: .sendFailed)
                         return
@@ -1056,6 +1173,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 }
             }
         } onCancel: { [weak self] in
+            cancelBox.cancel()
             self?.bleQueue.async {
                 guard let self, let entry = self.wifiWaiters.removeValue(forKey: waiterID) else { return }
                 entry.resume(nil)
@@ -1080,8 +1198,14 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         }
     }
 
-    private func applyHotspotConfiguration(ssid: String, passphrase: String) async -> Result<Void, Error> {
-        await withCheckedContinuation { cont in
+    private enum HotspotApplyOutcome {
+        case freshSuccess
+        case alreadyAssociated
+        case failure(Error)
+    }
+
+    private func applyHotspotConfiguration(ssid: String, passphrase: String, allowStaleRetry: Bool = true) async -> Result<Void, Error> {
+        let first: HotspotApplyOutcome = await withCheckedContinuation { cont in
             let config = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
             config.joinOnce = true
             NEHotspotConfigurationManager.shared.apply(config) { error in
@@ -1089,14 +1213,34 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                     let nsErr = error as NSError
                     if nsErr.domain == NEHotspotConfigurationErrorDomain,
                        nsErr.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
-                        cont.resume(returning: .success(()))
+                        cont.resume(returning: .alreadyAssociated)
                         return
                     }
                     cont.resume(returning: .failure(error))
                 } else {
-                    cont.resume(returning: .success(()))
+                    cont.resume(returning: .freshSuccess)
                 }
             }
+        }
+        switch first {
+        case .freshSuccess:
+            return .success(())
+        case .failure(let err):
+            return .failure(err)
+        case .alreadyAssociated:
+            // Only retry on stale iOS `.alreadyAssociated` ghost state if DHCP still hasn't
+            // assigned a `192.168.54.0/24` IPv4 after a brief grace window.
+            if allowStaleRetry && !GalleryClient.isAnyIPv4InCameraAPSubnet(GalleryClient.currentWifiIPv4s()) {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard !Task.isCancelled else { return .success(()) }
+                if !GalleryClient.isAnyIPv4InCameraAPSubnet(GalleryClient.currentWifiIPv4s()) {
+                    NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled else { return .success(()) }
+                    return await applyHotspotConfiguration(ssid: ssid, passphrase: passphrase, allowStaleRetry: false)
+                }
+            }
+            return .success(())
         }
     }
 
@@ -1213,6 +1357,22 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             if p.state == .connecting {
                 DispatchQueue.main.async { self.phase = .waitingForCamera }
             }
+            return
+        }
+
+        if let connected = centralManager.retrieveConnectedPeripherals(withServices: [GeotagProtocol.serviceUUID]).first(where: { p in
+            p.identifier == savedID || (bleSavedCameraName != nil && p.name == bleSavedCameraName)
+        }) {
+            stopFallbackScanIfNeeded()
+            activePeripheral = connected
+            connected.delegate = self
+            publishPeripheralState(connected)
+            DispatchQueue.main.async { self.phase = .waitingForCamera }
+            // Per CoreBluetooth contract, always call connect() on this CBCentralManager instance
+            // so didConnect fires, rotated UUIDs persist, and discoverServices cannot fail .notConnected.
+            centralManager.connect(connected, options: nil)
+            publishPeripheralState(connected)
+            appendLog("Connecting OS-held BLE peripheral \(connected.name ?? savedID.uuidString)")
             return
         }
 
@@ -1665,7 +1825,10 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        guard peripheral.identifier == activePeripheral?.identifier else { return }
+        guard peripheral.identifier == activePeripheral?.identifier else {
+            appendLog("Ignoring stale disconnect callback from \(peripheral.identifier.uuidString.prefix(8))")
+            return
+        }
         publishPeripheralState(peripheral)
         gpsFixChar = nil
         timeSyncChar = nil
@@ -1705,11 +1868,19 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
             self.cameraSupportsWifiControl = false
             self.wifiProbeState = .disconnected
             self.cameraWifiStatus = nil
+            self.autoRejoinAttemptedSSID = nil
+            if !GalleryStore.shared.connectionState.isConnected {
+                if let ssid = self.lastJoinedHotspotSSID, !ssid.isEmpty {
+                    NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                }
+                self.lastJoinedHotspotSSID = nil
+            }
             self.wifiJoinPhase = .idle
             self.isNotifySubscribed = false
             self.disconnectedAt = Date()
             self.lastDisconnectReason = errDesc
             self.phase = hasSaved ? (shouldReconn ? .waitingForCamera : .disconnected) : .unpaired
+            GalleryStore.shared.handleCameraBLEDisconnected()
         }
         appendLog("Disconnected (\(errDesc)) -> GPS stopped")
         armPendingReconnect()
@@ -1844,8 +2015,63 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         DispatchQueue.main.async {
             self.cameraSupportsWifiControl = true
             self.wifiProbeState = .confirmed(transport: xport)
-            let shouldRedact = GalleryStore.shared.connectionState.isConnected || self.wifiJoinPhase == .idle
+            let store = GalleryStore.shared
+            let isGalleryConnecting: Bool
+            if case .connecting = store.connectionState { isGalleryConnecting = true } else { isGalleryConnecting = false }
+            let willAutoRejoinAP = (
+                !self.wifiJoinPhase.isBusy &&
+                wifiSt.state == .apReady &&
+                !store.connectionState.isConnected && !isGalleryConnecting &&
+                !store.isUserManuallyDisconnected &&
+                !GalleryClient.isAnyIPv4InCameraAPSubnet(GalleryClient.currentWifiIPv4s()) &&
+                UIApplication.shared.applicationState == .active &&
+                !wifiSt.ssid.isEmpty && !wifiSt.psk.isEmpty &&
+                wifiSt.flags.contains(.galiosLoaded) &&
+                wifiSt.flags.contains(.galiosRunning) &&
+                self.autoRejoinAttemptedSSID != wifiSt.ssid
+            )
+            let shouldRedact = !willAutoRejoinAP && (store.connectionState.isConnected || self.wifiJoinPhase == .idle)
             self.cameraWifiStatus = (shouldRedact && !wifiSt.psk.isEmpty) ? wifiSt.withRedactedPSK : wifiSt
+
+            guard !self.wifiJoinPhase.isBusy else { return }
+            switch wifiSt.state {
+            case .off:
+                self.autoRejoinAttemptedSSID = nil
+                if let h = store.connectedHost, GalleryStore.isCameraAPHost(h) {
+                    store.disconnect(userInitiated: false)
+                }
+                if let ssid = self.lastJoinedHotspotSSID, !ssid.isEmpty {
+                    NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                    self.lastJoinedHotspotSSID = nil
+                }
+            case .staReady:
+                if let h = store.connectedHost, GalleryStore.isCameraAPHost(h) {
+                    store.disconnect(userInitiated: false)
+                }
+                if let ssid = self.lastJoinedHotspotSSID, !ssid.isEmpty {
+                    NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                    self.lastJoinedHotspotSSID = nil
+                }
+                if !wifiSt.ipAddress.isEmpty,
+                   wifiSt.flags.contains(.galiosLoaded),
+                   wifiSt.flags.contains(.galiosRunning) {
+                    let port = wifiSt.tcpPort != 0 ? wifiSt.tcpPort : GalleryProtocol.defaultTCPPort
+                    store.autoConnectIfReachable(host: wifiSt.ipAddress, port: port, isCameraAP: false)
+                }
+            case .apReady:
+                let host = wifiSt.ipAddress.isEmpty ? GalleryProtocol.defaultAPHost : wifiSt.ipAddress
+                let port = wifiSt.tcpPort != 0 ? wifiSt.tcpPort : GalleryProtocol.defaultTCPPort
+                if !store.connectionState.isConnected && !isGalleryConnecting && !store.isUserManuallyDisconnected {
+                    if GalleryClient.isAnyIPv4InCameraAPSubnet(GalleryClient.currentWifiIPv4s()) {
+                        store.autoConnectIfReachable(host: host, port: port, isCameraAP: true)
+                    } else if willAutoRejoinAP {
+                        self.autoRejoinAttemptedSSID = wifiSt.ssid
+                        self.startRejoinExistingHotspot(status: wifiSt)
+                    }
+                }
+            case .starting, .error:
+                break
+            }
         }
         let stName: String
         switch wifiSt.state {

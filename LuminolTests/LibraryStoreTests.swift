@@ -1,4 +1,5 @@
 import XCTest
+import CoreImage
 @testable import Luminol
 
 final class LibraryStoreTests: XCTestCase {
@@ -481,8 +482,7 @@ final class LibraryStoreTests: XCTestCase {
 
     func testGalleryImageCacheInMemoryJPEGPersistsAfterHEICEncodingAndNeverWritesToDisk() throws {
         let testKey = "unit_test_lru_\(UUID().uuidString)"
-        let cache = GalleryImageCache.shared
-        defer { cache.removeInMemoryJPEG(for: testKey) }
+        let cache = GalleryImageCache(rootURL: tempDir.appendingPathComponent("cache_lru", isDirectory: true))
 
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1.0
@@ -502,6 +502,7 @@ final class LibraryStoreTests: XCTestCase {
         let vault = LocalMediaVault(rootURL: vaultDir)
         let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpegData))
         vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: testKey, sync: true)
+        cache.flushIOForTesting()
 
         XCTAssertEqual(cache.inMemoryJPEG(for: testKey), jpegData)
         XCTAssertNil(cache.previewDataURL(for: testKey))
@@ -537,11 +538,7 @@ final class LibraryStoreTests: XCTestCase {
 
         // Verify local preview/thumb/LRU cleanup removes every tier for an un-downloaded photo
         let key = "unit_test_del_preview_\(UUID().uuidString)"
-        let cache = GalleryImageCache.shared
-        defer {
-            cache.removePreview(for: key)
-            cache.removeThumbnail(for: key)
-        }
+        let cache = GalleryImageCache(rootURL: tempDir.appendingPathComponent("cache_del", isDirectory: true))
         let vaultDir = tempDir.appendingPathComponent("vault_del", isDirectory: true)
         let vault = LocalMediaVault(rootURL: vaultDir)
 
@@ -557,11 +554,13 @@ final class LibraryStoreTests: XCTestCase {
         cache.storeInMemoryJPEG(jpgData, for: key)
         cache.cacheDecodedThumbnail(img, for: key)
         cache.storePreviewEncoded(encoded.data, isHEIC: encoded.isHEIC, decodedImage: img, for: key)
+        cache.flushIOForTesting()
         vault.storePersistentThumb(data: jpgData, for: key, sync: true)
         vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: key, sync: true)
 
         cache.removePreview(for: key)
         cache.removeThumbnail(for: key)
+        cache.flushIOForTesting()
         vault.deletePersistentThumb(for: key, sync: true)
 
         XCTAssertNil(cache.inMemoryJPEG(for: key))
@@ -569,5 +568,174 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertNil(cache.memoryPreview(for: key))
         XCTAssertFalse(vault.hasPersistentThumb(for: key))
         XCTAssertFalse(vault.hasPersistentHDThumb(for: key))
+    }
+
+    func testCopyPersistentHDThumbToPinnedPreviewReusesExistingHEIC() throws {
+        let vaultDir = tempDir.appendingPathComponent("vault_copy_hd", isDirectory: true)
+        let vault = LocalMediaVault(rootURL: vaultDir)
+        let hash = "abcdef0123456789abcdef0123456789"
+
+        XCTAssertFalse(vault.copyPersistentHDThumbToPinnedPreview(for: hash, sync: true))
+        XCTAssertNil(vault.pinnedPreviewExistingURL(for: hash))
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let img = UIGraphicsImageRenderer(size: CGSize(width: 1620, height: 1080), format: fmt).image { ctx in
+            UIColor.systemPurple.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1620, height: 1080))
+        }
+        let jpg = try XCTUnwrap(img.jpegData(compressionQuality: 0.8))
+        let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpg))
+        // Seed an alternate extension pinned preview first and ensure atomic overwrite cleans it up.
+        vault.storePinnedPreview(data: jpg, isHEIC: !encoded.isHEIC, for: hash)
+        vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: hash, sync: true)
+
+        XCTAssertTrue(vault.copyPersistentHDThumbToPinnedPreview(for: hash, sync: true))
+        let pinnedURL = try XCTUnwrap(vault.pinnedPreviewExistingURL(for: hash))
+        let copiedData = try Data(contentsOf: pinnedURL)
+        XCTAssertEqual(copiedData, encoded.data)
+        XCTAssertEqual(pinnedURL.pathExtension.lowercased(), encoded.isHEIC ? "heic" : "jpg")
+        if encoded.isHEIC {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: vault.pinnedPreviewURL(for: hash).path))
+        }
+
+        // Path traversal guard: vaultOriginalExists/vaultOriginalURL must reject escaping originalsDir.
+        XCTAssertFalse(vault.vaultOriginalExists(relPath: "../thumbs/foo.jpg"))
+    }
+
+    @MainActor
+    func testIsCacheableFullJPEGValidatesKindAndSize() {
+        let item = makeItem(objID: 10, stem: "P1000910", wallClock: "20261227_170001")
+        _ = db.reconcileCatalog(liveItems: [item], scannedSlots: [0], cameraID: "S5")
+        let asset = db.asset(for: item.assetHash)!
+        var fullData = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        fullData.append(Data(repeating: 0xAA, count: Int(asset.jpgSize) - 4))
+        XCTAssertTrue(GalleryStore.isCacheableFullJPEG(data: fullData, asset: asset, deliveredKind: .fullJPG, expectedSize: fullData.count))
+        XCTAssertTrue(GalleryStore.isCacheableFullJPEG(data: fullData, asset: asset, deliveredKind: .preview, expectedSize: fullData.count))
+        XCTAssertFalse(GalleryStore.isCacheableFullJPEG(data: fullData, asset: asset, deliveredKind: .thumb, expectedSize: fullData.count))
+        // Downscaled preview smaller than asset.jpgSize must NOT be cached as full JPG.
+        var smallPreview = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        smallPreview.append(Data(repeating: 0xBB, count: 2048))
+        XCTAssertFalse(GalleryStore.isCacheableFullJPEG(data: smallPreview, asset: asset, deliveredKind: .preview, expectedSize: smallPreview.count))
+    }
+
+    func testCameraAPSubnetDetection() {
+        func ipv4NBO(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> UInt32 {
+            var v: UInt32 = 0
+            withUnsafeMutableBytes(of: &v) { raw in
+                raw[0] = a; raw[1] = b; raw[2] = c; raw[3] = d
+            }
+            return v
+        }
+
+        XCTAssertFalse(GalleryClient.isAnyIPv4InCameraAPSubnet([]))
+        XCTAssertFalse(GalleryClient.isAnyIPv4InCameraAPSubnet([ipv4NBO(192, 168, 1, 42)]))
+        XCTAssertFalse(GalleryClient.isAnyIPv4InCameraAPSubnet([ipv4NBO(192, 168, 55, 2)]))
+        XCTAssertFalse(GalleryClient.isAnyIPv4InCameraAPSubnet([ipv4NBO(10, 0, 54, 2)]))
+        XCTAssertTrue(GalleryClient.isAnyIPv4InCameraAPSubnet([ipv4NBO(192, 168, 54, 2)]))
+        XCTAssertTrue(GalleryClient.isAnyIPv4InCameraAPSubnet([ipv4NBO(192, 168, 1, 42), ipv4NBO(192, 168, 54, 15)]))
+    }
+
+    func testHDRGainMapHEICEncodeAndDecodeRoundTrip() throws {
+        guard #available(iOS 18.0, *) else {
+            throw XCTSkip("ISO 21496-1 Gain Map encoding requires iOS 18+")
+        }
+        let width = 640
+        let height = 480
+        let cs = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder16Little.rawValue
+                | CGBitmapInfo.floatComponents.rawValue
+                | CGImageAlphaInfo.noneSkipLast.rawValue
+        )
+        var pixels = [UInt16](repeating: 0, count: width * height * 4)
+        let midVal = Float16(0.5).bitPattern
+        let hdrVal = Float16(2.5).bitPattern // > 1.0 SDR white => true HDR specular highlight
+        let oneVal = Float16(1.0).bitPattern
+        for y in 0..<height {
+            for x in 0..<width {
+                let off = (y * width + x) * 4
+                let v = (x >= width / 2 && y < height / 2) ? hdrVal : midVal
+                pixels[off + 0] = v
+                pixels[off + 1] = v
+                pixels[off + 2] = v
+                pixels[off + 3] = oneVal
+            }
+        }
+        let data = Data(bytes: &pixels, count: pixels.count * MemoryLayout<UInt16>.size)
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let hdrCG = try XCTUnwrap(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: width * 8,
+            space: cs,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+
+        // Encode as ISO 21496-1 Gain Map JPEG via CoreImage (matching hdrgm.s5p output format)
+        let ciCtx = CIContext(options: [.cacheIntermediates: false])
+        let hdrCI = CIImage(cgImage: hdrCG, options: [.contentHeadroom: 2.5])
+        let sdrCS = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        var sdrPixels = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let off = (y * width + x) * 4
+                let v: UInt8 = (x >= width / 2 && y < height / 2) ? 255 : 186
+                sdrPixels[off + 0] = v
+                sdrPixels[off + 1] = v
+                sdrPixels[off + 2] = v
+                sdrPixels[off + 3] = 255
+            }
+        }
+        let sdrProvider = try XCTUnwrap(CGDataProvider(data: Data(sdrPixels) as CFData))
+        let sdrCG = try XCTUnwrap(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: sdrCS,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: sdrProvider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let hdrJPEG = try XCTUnwrap(ciCtx.jpegRepresentation(
+            of: CIImage(cgImage: sdrCG),
+            colorSpace: sdrCS,
+            options: [.hdrImage: hdrCI]
+        ))
+        XCTAssertTrue(GalleryImageCache.hasHDRGainMap(in: hdrJPEG))
+
+        // Verify the Gain Map-preserving encoder itself produces a valid ISO/Apple Gain Map container
+        let directHDR = try XCTUnwrap(GalleryImageCache.encodeHDRGainMapPreview(
+            sdrCI: CIImage(cgImage: sdrCG),
+            hdrCI: hdrCI,
+            maxPixel: 1620,
+            heicQuality: GalleryImageCache.hdHEICQuality
+        ))
+        XCTAssertTrue(GalleryImageCache.hasHDRGainMap(in: directHDR.data))
+
+        // Round-trip through encodeHDImage; enforce full HDR assertions when runtime supports .expandToHDR
+        let srcExpCI = CIImage(data: hdrJPEG, options: [.applyOrientationProperty: true, .expandToHDR: true])
+        let srcHeadroom = srcExpCI?.contentHeadroom ?? 1.0
+        let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: hdrJPEG, maxPixel: 1620))
+        if srcHeadroom > 1.0 {
+            XCTAssertTrue(encoded.decodedImage.isHighDynamicRange)
+            XCTAssertTrue(GalleryImageCache.hasHDRGainMap(in: encoded.data))
+            let viewerImg = try XCTUnwrap(GalleryImageCache.decodeImage(from: encoded.data, maxPixel: 1620, preferHDR: true))
+            XCTAssertTrue(viewerImg.isHighDynamicRange)
+        }
+
+        // Grid thumbnail decode stays lightweight SDR
+        let thumbImg = try XCTUnwrap(GalleryImageCache.decodeImage(from: directHDR.data, maxPixel: 360, preferHDR: false))
+        XCTAssertFalse(thumbImg.isHighDynamicRange)
     }
 }

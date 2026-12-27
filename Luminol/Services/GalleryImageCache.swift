@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import ImageIO
+import CoreImage
 import CoreLocation
 import UniformTypeIdentifiers
 
@@ -117,6 +118,8 @@ final class GalleryImageCache: @unchecked Sendable {
     /// Strict RAM-only cap for keeping received original JPG bytes after HEIC preview encoding.
     static let maxInMemoryJPEGBytes: Int = 100 * 1024 * 1024
 
+    private static let hdrCIContext = CIContext(options: [.cacheIntermediates: false])
+
     private let thumbMem = NSCache<NSString, UIImage>()
     private let previewMem = NSCache<NSString, UIImage>()
     private let metaMem = NSCache<NSString, BoxedExif>()
@@ -136,20 +139,24 @@ final class GalleryImageCache: @unchecked Sendable {
         init(_ v: PhotoExifMetadata) { self.value = v }
     }
 
-    private init() {
+    init(rootURL: URL? = nil) {
         thumbMem.totalCostLimit = 24 * 1024 * 1024
         thumbMem.countLimit = 260
         previewMem.totalCostLimit = 40 * 1024 * 1024
         previewMem.countLimit = 5
         metaMem.countLimit = 600
 
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        self.rootURL = caches.appendingPathComponent("LuminolGallery", isDirectory: true)
-        self.thumbsDir = rootURL.appendingPathComponent("thumbs", isDirectory: true)
-        self.previewsDir = rootURL.appendingPathComponent("previews", isDirectory: true)
-        self.metaDir = rootURL.appendingPathComponent("meta", isDirectory: true)
+        if let rootURL {
+            self.rootURL = rootURL
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            self.rootURL = caches.appendingPathComponent("LuminolGallery", isDirectory: true)
+        }
+        self.thumbsDir = self.rootURL.appendingPathComponent("thumbs", isDirectory: true)
+        self.previewsDir = self.rootURL.appendingPathComponent("previews", isDirectory: true)
+        self.metaDir = self.rootURL.appendingPathComponent("meta", isDirectory: true)
 
-        for d in [rootURL, thumbsDir, previewsDir, metaDir] {
+        for d in [self.rootURL, thumbsDir, previewsDir, metaDir] {
             try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
 
@@ -159,6 +166,16 @@ final class GalleryImageCache: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             self?.purgeMemoryCaches()
+        }
+    }
+
+    func flushIOForTesting() {
+        ioQueue.sync {}
+    }
+
+    deinit {
+        if let memWarnObserver {
+            NotificationCenter.default.removeObserver(memWarnObserver)
         }
     }
 
@@ -258,7 +275,7 @@ final class GalleryImageCache: @unchecked Sendable {
         } else {
             return nil
         }
-        guard let img = LocalMediaVault.decodeImage(fromFile: url, maxPixel: Self.hdMaxPixelSize) else { return nil }
+        guard let img = LocalMediaVault.decodeImage(fromFile: url, maxPixel: Self.hdMaxPixelSize, preferHDR: true) else { return nil }
         previewMem.setObject(img, forKey: key as NSString, cost: Self.imageCost(img))
         touchModificationDate(url)
         return img
@@ -437,9 +454,31 @@ final class GalleryImageCache: @unchecked Sendable {
         }
     }
 
-    // MARK: - ImageIO Decoding, HEIC 1620×1080 Encoding & EXIF/GPS Enrichment
+    // MARK: - ImageIO Decoding, HDR Gain Map Detection, HEIC 1620×1080 Encoding & EXIF/GPS Enrichment
+
+    /// Returns true if the image source carries an ISO/TS 21496-1 (hdrgm / iOS 18+)
+    /// or Apple HDR Gain Map auxiliary image.
+    static func hasHDRGainMap(in src: CGImageSource) -> Bool {
+        if #available(iOS 18.0, *) {
+            if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil {
+                return true
+            }
+        }
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+            return true
+        }
+        return false
+    }
+
+    static func hasHDRGainMap(in data: Data) -> Bool {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return hasHDRGainMap(in: src)
+    }
 
     /// Downscale once with EXIF orientation baked upright and encode to HEIC (falling back to JPEG).
+    /// On iOS 18+, HDR Gain Map sources (e.g. `hdrgm.s5p` ISO/TS 21496-1 JPEGs) are expanded via
+    /// `CIImage(.expandToHDR)` + `CIContext.createCGImage(.RGBAh, extendedLinearDisplayP3)` and
+    /// encoded with `.hdrImage` (HEIC first, ISO Gain Map JPEG fallback if HEIF drops the map).
     /// Do NOT copy raw EXIF orientation tags into the destination to avoid double-rotation.
     static func encodeHDImage(
         from data: Data,
@@ -447,7 +486,26 @@ final class GalleryImageCache: @unchecked Sendable {
         heicQuality: CGFloat = hdHEICQuality
     ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return encodeHDImage(fromSource: src, maxPixel: maxPixel, heicQuality: heicQuality)
+        let isGM = hasHDRGainMap(in: src)
+        if #available(iOS 18.0, *), isGM {
+            if let sdrCI = CIImage(data: data, options: [.applyOrientationProperty: true]),
+               let hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+               let result = encodeHDRGainMapPreview(
+                   sdrCI: sdrCI,
+                   hdrCI: hdrCI,
+                   maxPixel: maxPixel,
+                   heicQuality: heicQuality
+               ) {
+                return result
+            }
+        }
+        guard let fallback = encodeHDImage(fromSource: src, maxPixel: maxPixel, heicQuality: heicQuality) else {
+            return nil
+        }
+        if isGM, #available(iOS 17.0, *), let liveHDR = decodeHDRImage(data: data, maxPixel: maxPixel), liveHDR.isHighDynamicRange {
+            return (fallback.data, fallback.isHEIC, liveHDR)
+        }
+        return fallback
     }
 
     static func encodeHDImage(
@@ -456,7 +514,158 @@ final class GalleryImageCache: @unchecked Sendable {
         heicQuality: CGFloat = hdHEICQuality
     ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return encodeHDImage(fromSource: src, maxPixel: maxPixel, heicQuality: heicQuality)
+        let isGM = hasHDRGainMap(in: src)
+        if #available(iOS 18.0, *), isGM {
+            if let sdrCI = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
+               let hdrCI = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+               let result = encodeHDRGainMapPreview(
+                   sdrCI: sdrCI,
+                   hdrCI: hdrCI,
+                   maxPixel: maxPixel,
+                   heicQuality: heicQuality
+               ) {
+                return result
+            }
+        }
+        guard let fallback = encodeHDImage(fromSource: src, maxPixel: maxPixel, heicQuality: heicQuality) else {
+            return nil
+        }
+        if isGM, #available(iOS 17.0, *), let liveHDR = decodeHDRImage(url: url, maxPixel: maxPixel), liveHDR.isHighDynamicRange {
+            return (fallback.data, fallback.isHEIC, liveHDR)
+        }
+        return fallback
+    }
+
+    @available(iOS 18.0, *)
+    static func encodeHDRGainMapPreview(
+        sdrCI: CIImage,
+        hdrCI: CIImage,
+        maxPixel: Int,
+        heicQuality: CGFloat
+    ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
+        guard hdrCI.contentHeadroom > 1.0 else { return nil }
+        return autoreleasepool {
+            let maxDim = max(sdrCI.extent.width, sdrCI.extent.height)
+            guard maxDim > 0, !sdrCI.extent.isInfinite else { return nil }
+            let scale = min(1.0, CGFloat(maxPixel) / maxDim)
+            let scaledSDR = scale < 0.999 ? sdrCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : sdrCI
+            let scaledHDR = scale < 0.999 ? hdrCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : hdrCI
+            let sdrCS = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            let qualityKey = CIImageRepresentationOption(
+                rawValue: kCGImageDestinationLossyCompressionQuality as String
+            )
+            let encodeOpts: [CIImageRepresentationOption: Any] = [
+                qualityKey: heicQuality,
+                .hdrImage: scaledHDR
+            ]
+            if let isoHeic = hdrCIContext.heifRepresentation(
+                of: scaledSDR,
+                format: .RGBA8,
+                colorSpace: sdrCS,
+                options: encodeOpts
+            ), !isoHeic.isEmpty, hasHDRGainMap(in: isoHeic) {
+                if let decodedUI = decodeHDRImage(data: isoHeic, maxPixel: maxPixel)
+                    ?? renderExpandedHDRImage(scaledHDR, maxPixel: maxPixel) {
+                    return (isoHeic, true, decodedUI)
+                }
+            }
+            if let isoJpeg = hdrCIContext.jpegRepresentation(
+                of: scaledSDR,
+                colorSpace: sdrCS,
+                options: encodeOpts
+            ), !isoJpeg.isEmpty, hasHDRGainMap(in: isoJpeg) {
+                if let decodedUI = decodeHDRImage(data: isoJpeg, maxPixel: maxPixel)
+                    ?? renderExpandedHDRImage(scaledHDR, maxPixel: maxPixel) {
+                    return (isoJpeg, false, decodedUI)
+                }
+            }
+            return nil
+        }
+    }
+
+    private static func clampedMaxPixel(for src: CGImageSource, requested: Int) -> Int {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              max(w, h) > 0 else {
+            return requested
+        }
+        return min(requested, max(w, h))
+    }
+
+    @available(iOS 17.0, *)
+    private static func makeHDRReaderConfiguration(src: CGImageSource?, maxPixel: Int) -> UIImageReader.Configuration {
+        var cfg = UIImageReader.Configuration()
+        cfg.prefersHighDynamicRange = true
+        cfg.preparesImagesForDisplay = false
+        if let src,
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let w = props[kCGImagePropertyPixelWidth] as? Int,
+           let h = props[kCGImagePropertyPixelHeight] as? Int,
+           max(w, h) > maxPixel {
+            cfg.preferredThumbnailSize = CGSize(width: maxPixel, height: maxPixel)
+        } else {
+            cfg.preferredThumbnailSize = .zero
+        }
+        return cfg
+    }
+
+    @available(iOS 17.0, *)
+    private static func renderExpandedHDRImage(_ hdrCI: CIImage, maxPixel: Int) -> UIImage? {
+        let maxDim = max(hdrCI.extent.width, hdrCI.extent.height)
+        guard maxDim > 0, !hdrCI.extent.isInfinite else { return nil }
+        let scale = min(1.0, CGFloat(maxPixel) / maxDim)
+        let scaled = scale < 0.999 ? hdrCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : hdrCI
+        guard let extCS = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
+              let cg = hdrCIContext.createCGImage(
+                  scaled,
+                  from: scaled.extent.integral,
+                  format: .RGBAh,
+                  colorSpace: extCS
+              ) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    @available(iOS 17.0, *)
+    static func decodeHDRImage(data: Data, maxPixel: Int) -> UIImage? {
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                  hasHDRGainMap(in: src) else {
+                return nil
+            }
+            let readerImg = UIImageReader(configuration: makeHDRReaderConfiguration(src: src, maxPixel: maxPixel))
+                .image(data: data)
+            if let readerImg, readerImg.isHighDynamicRange {
+                return readerImg
+            }
+            if let hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+               let expanded = renderExpandedHDRImage(hdrCI, maxPixel: maxPixel) {
+                return expanded
+            }
+            return readerImg
+        }
+    }
+
+    @available(iOS 17.0, *)
+    static func decodeHDRImage(url: URL, maxPixel: Int) -> UIImage? {
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  hasHDRGainMap(in: src) else {
+                return nil
+            }
+            let readerImg = UIImageReader(configuration: makeHDRReaderConfiguration(src: src, maxPixel: maxPixel))
+                .image(contentsOf: url)
+            if let readerImg, readerImg.isHighDynamicRange {
+                return readerImg
+            }
+            if let hdrCI = CIImage(contentsOf: url, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+               let expanded = renderExpandedHDRImage(hdrCI, maxPixel: maxPixel) {
+                return expanded
+            }
+            return readerImg
+        }
     }
 
     private static func encodeHDImage(
@@ -465,15 +674,18 @@ final class GalleryImageCache: @unchecked Sendable {
         heicQuality: CGFloat
     ) -> (data: Data, isHEIC: Bool, decodedImage: UIImage)? {
         autoreleasepool {
+            let effMaxPixel = clampedMaxPixel(for: src, requested: maxPixel)
             let decodeOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
+                kCGImageSourceThumbnailMaxPixelSize: effMaxPixel
             ]
             guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, decodeOpts as CFDictionary) else {
                 return nil
             }
+
+            let decodedUI = UIImage(cgImage: cg)
 
             let heicData = NSMutableData()
             let heicProps: [CFString: Any] = [
@@ -487,7 +699,7 @@ final class GalleryImageCache: @unchecked Sendable {
             ) {
                 CGImageDestinationAddImage(dest, cg, heicProps as CFDictionary)
                 if CGImageDestinationFinalize(dest), heicData.length > 0 {
-                    return (heicData as Data, true, UIImage(cgImage: cg))
+                    return (heicData as Data, true, decodedUI)
                 }
             }
 
@@ -503,7 +715,7 @@ final class GalleryImageCache: @unchecked Sendable {
             ) {
                 CGImageDestinationAddImage(dest, cg, jpgProps as CFDictionary)
                 if CGImageDestinationFinalize(dest), jpgData.length > 0 {
-                    return (jpgData as Data, false, UIImage(cgImage: cg))
+                    return (jpgData as Data, false, decodedUI)
                 }
             }
 
@@ -511,14 +723,26 @@ final class GalleryImageCache: @unchecked Sendable {
         }
     }
 
-    static func decodeImage(from data: Data, maxPixel: Int) -> UIImage? {
+    static func decodeImage(from data: Data, maxPixel: Int, preferHDR: Bool = false) -> UIImage? {
         autoreleasepool {
+            if preferHDR, #available(iOS 17.0, *) {
+                if let hdr = decodeHDRImage(data: data, maxPixel: maxPixel) {
+                    return hdr
+                }
+            }
             guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            return decodeImage(fromSource: src, maxPixel: maxPixel, preferHDR: false)
+        }
+    }
+
+    static func decodeImage(fromSource src: CGImageSource, maxPixel: Int, preferHDR: Bool = false) -> UIImage? {
+        autoreleasepool {
+            let effMaxPixel = clampedMaxPixel(for: src, requested: maxPixel)
             let opts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
+                kCGImageSourceThumbnailMaxPixelSize: effMaxPixel
             ]
             if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
                 return UIImage(cgImage: cg)

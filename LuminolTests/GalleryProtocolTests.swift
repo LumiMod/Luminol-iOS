@@ -188,4 +188,47 @@ final class GalleryProtocolTests: XCTestCase {
         XCTAssertNotEqual(forced.latitude, 22.50, accuracy: 1e-4)
         XCTAssertNotEqual(forced.longitude, 114.05, accuracy: 1e-4)
     }
+
+    func testStandbyProtocolCodecAndFlags() {
+        let cliFlags: GalleryProtocol.ClientFlags = [.useBUDP, .enterStandby]
+        XCTAssertEqual(cliFlags.rawValue, (1 << 0) | (1 << 2))
+        let helloPayload = GalleryProtocol.encodeHelloPayload(clientBUDPPort: 50000, flags: cliFlags)
+        XCTAssertEqual(helloPayload.count, 8)
+        XCTAssertEqual(GalleryProtocol.readU32LE(helloPayload, at: 4), cliFlags.rawValue)
+
+        var helloRsp = Data(repeating: 0, count: 48)
+        helloRsp[4] = 0x80 // liveSync
+        helloRsp[5] = 0x01 // standby (1 << 8)
+        let decodedHello = GalleryProtocol.decodeHelloResponse(helloRsp)
+        XCTAssertNotNil(decodedHello)
+        XCTAssertTrue(decodedHello!.supportsLiveSync)
+        XCTAssertTrue(decodedHello!.supportsStandby)
+
+        var statusRsp = Data(repeating: 0, count: 16)
+        statusRsp[12] = UInt8(GalleryProtocol.StatusFlags.standby.rawValue)
+        let decodedStatus = GalleryProtocol.decodeStatusResponse(statusRsp)
+        XCTAssertNotNil(decodedStatus)
+        XCTAssertTrue(decodedStatus!.isStandby)
+        XCTAssertFalse(decodedStatus!.isBusy)
+
+        let onPayload = GalleryProtocol.encodeSetStandbyPayload(enabled: true)
+        XCTAssertEqual(Array(onPayload), [1, 0, 0, 0])
+        let offPayload = GalleryProtocol.encodeSetStandbyPayload(enabled: false)
+        XCTAssertEqual(Array(offPayload), [0, 0, 0, 0])
+
+        let stbRsp = GalleryProtocol.decodeStandbyResponse(Data([0, 1, 0, 0]))
+        XCTAssertEqual(stbRsp, GalleryProtocol.StandbyResponse(status: 0, inStandby: true, pwrErrCode: 0))
+        // Non-zero startIndex Data slice decoding
+        let padded = Data([0xAA, 0xBB, 0, 1, 0, 0, 0xCC])
+        let sliced = padded[2..<6]
+        XCTAssertEqual(GalleryProtocol.decodeStandbyResponse(sliced), GalleryProtocol.StandbyResponse(status: 0, inStandby: true, pwrErrCode: 0))
+        let errRsp = GalleryProtocol.decodeStandbyResponse(Data([3, 0, 4, 0]))
+        XCTAssertEqual(errRsp, GalleryProtocol.StandbyResponse(status: 3, inStandby: false, pwrErrCode: 4))
+        XCTAssertNil(GalleryProtocol.decodeStandbyResponse(Data([0, 1])))
+        // Truncated meta/list payloads fail closed
+        XCTAssertNil(GalleryProtocol.decodeAssetMetaResponse(Data(repeating: 0, count: 12)))
+        var truncList = Data(repeating: 0, count: 12)
+        truncList[8] = 2 // claims 2 entries but has 0 entry bytes
+        XCTAssertNil(GalleryProtocol.decodeListResponse(truncList))
+    }
 }

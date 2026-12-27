@@ -179,6 +179,21 @@ final class BUDPReceiver: @unchecked Sendable {
         return v
     }
 
+    /// Send 3x synthetic final SACKs (`base = 0xFFFFFFFF`) across the active and pipelined chunk IDs
+    /// without mutating `cancelFlag`, allowing preemption of a stale CPU3 `s5netd` BUDP TX slot in < 2 ms.
+    func sendCancelSACKs(xferID: UInt32, cameraHost: String, cameraBUDPPort: UInt16) {
+        guard currentFD() >= 0, xferID != 0, cameraBUDPPort != 0,
+              let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else { return }
+        let sack0 = GalleryProtocol.encodeBUDPSACK(xferID: xferID, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
+        let sack1 = GalleryProtocol.encodeBUDPSACK(xferID: xferID &+ 1, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
+        let sack2 = GalleryProtocol.encodeBUDPSACK(xferID: xferID &+ 2, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
+        for _ in 0..<3 {
+            sendRaw(sack0, to: dst)
+            sendRaw(sack1, to: dst)
+            sendRaw(sack2, to: dst)
+        }
+    }
+
     /// Signal active `receiveBlock` to abort immediately and send 3x synthetic final SACKs
     /// (`base = 0xFFFFFFFF`) so DC-S5 CPU3 `s5netd` frees its BUDP TX slot in < 2 ms!
     func cancelActive(xferID: UInt32, cameraHost: String, cameraBUDPPort: UInt16) {
@@ -186,16 +201,7 @@ final class BUDPReceiver: @unchecked Sendable {
         cancelFlag = true
         cancelLock.unlock()
 
-        guard currentFD() >= 0, xferID != 0, cameraBUDPPort != 0,
-              let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else { return }
-        // Send cancel-SACK for both current xferID and next pipelined chunk (xferID + 1)
-        // in case DC-S5 already rolled over right before CMD_CANCEL arrived on TCP.
-        let sackCur = GalleryProtocol.encodeBUDPSACK(xferID: xferID, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
-        let sackNext = GalleryProtocol.encodeBUDPSACK(xferID: xferID &+ 1, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
-        for _ in 0..<3 {
-            sendRaw(sackCur, to: dst)
-            sendRaw(sackNext, to: dst)
-        }
+        sendCancelSACKs(xferID: xferID, cameraHost: cameraHost, cameraBUDPPort: cameraBUDPPort)
     }
 
     /// Warm ARP & iOS local network route with a 4-byte UDP punch packet.
@@ -231,6 +237,9 @@ final class BUDPReceiver: @unchecked Sendable {
         onContiguous: ((_ blockData: Data, _ contiguousLen: Int) -> Void)? = nil
     ) throws -> (Data, BUDPReceiveStats) {
         guard currentFD() >= 0 else { throw BUDPError.socketCreateFailed(EBADF) }
+        guard expectedLen >= 0 && expectedLen <= 2 * 1024 * 1024 else {
+            throw GalleryClientError.protocolError("Invalid BUDP block size (\(expectedLen))")
+        }
         guard let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else {
             throw BUDPError.invalidAddress(cameraHost)
         }

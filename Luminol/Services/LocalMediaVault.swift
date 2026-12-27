@@ -101,9 +101,10 @@ final class LocalMediaVault: @unchecked Sendable {
         let target = isHEIC ? hdHEIC : hdJPG
         let altHD = isHEIC ? hdJPG : hdHEIC
         let work = {
-            try? data.write(to: target, options: .atomic)
-            try? FileManager.default.removeItem(at: lowURL)
-            try? FileManager.default.removeItem(at: altHD)
+            if (try? data.write(to: target, options: .atomic)) != nil {
+                try? FileManager.default.removeItem(at: lowURL)
+                try? FileManager.default.removeItem(at: altHD)
+            }
         }
         if sync {
             ioQueue.sync(execute: work)
@@ -125,7 +126,7 @@ final class LocalMediaVault: @unchecked Sendable {
     /// Never falls back to the low-res 160×120 `.jpg` placeholder.
     func loadPersistentHDThumb(for hash: String, maxPixel: Int = GalleryImageCache.hdMaxPixelSize) -> UIImage? {
         guard let hdURL = persistentHDThumbURL(for: hash) else { return nil }
-        return Self.decodeImage(fromFile: hdURL, maxPixel: maxPixel)
+        return Self.decodeImage(fromFile: hdURL, maxPixel: maxPixel, preferHDR: true)
     }
 
     func deletePersistentThumb(for hash: String, sync: Bool = false) {
@@ -168,18 +169,32 @@ final class LocalMediaVault: @unchecked Sendable {
         return (originalsDir.appendingPathComponent(fileName), "originals/\(fileName)")
     }
 
+    private func isInsideOriginalsDir(_ url: URL) -> Bool {
+        let base = originalsDir.standardizedFileURL.path
+        let prefix = base.hasSuffix("/") ? base : (base + "/")
+        return url.standardizedFileURL.path.hasPrefix(prefix)
+    }
+
     func vaultOriginalURL(relPath: String) -> URL {
-        rootURL.appendingPathComponent(relPath)
+        let candidate = rootURL.appendingPathComponent(relPath).standardizedFileURL
+        if isInsideOriginalsDir(candidate) {
+            return candidate
+        }
+        // Fail closed for path traversal attempts without throwing across call sites.
+        return originalsDir.appendingPathComponent("_invalid_")
     }
 
     func vaultOriginalExists(relPath: String?) -> Bool {
         guard let relPath, !relPath.isEmpty else { return false }
-        return FileManager.default.fileExists(atPath: vaultOriginalURL(relPath: relPath).path)
+        let url = vaultOriginalURL(relPath: relPath)
+        guard isInsideOriginalsDir(url) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     func deleteVaultOriginal(relPath: String?) {
         guard let relPath, !relPath.isEmpty else { return }
         let url = vaultOriginalURL(relPath: relPath)
+        guard isInsideOriginalsDir(url) else { return }
         ioQueue.async {
             try? FileManager.default.removeItem(at: url)
         }
@@ -200,7 +215,7 @@ final class LocalMediaVault: @unchecked Sendable {
         if isVideo {
             return Self.extractVideoFrame(url: url, maxPixel: maxPixel)
         }
-        return Self.decodeImage(fromFile: url, maxPixel: maxPixel)
+        return Self.decodeImage(fromFile: url, maxPixel: maxPixel, preferHDR: true)
     }
 
     // MARK: - Pinned Previews (Fast Offline Review for Photos-Saved Assets)
@@ -226,14 +241,62 @@ final class LocalMediaVault: @unchecked Sendable {
         let target = isHEIC ? pinnedPreviewHEICURL(for: hash) : pinnedPreviewURL(for: hash)
         let alt = isHEIC ? pinnedPreviewURL(for: hash) : pinnedPreviewHEICURL(for: hash)
         ioQueue.async {
-            try? data.write(to: target, options: .atomic)
+            if (try? data.write(to: target, options: .atomic)) != nil {
+                try? FileManager.default.removeItem(at: alt)
+            }
+        }
+    }
+
+    /// Reuses an already-encoded `_hd.heic`/`_hd.jpg` thumbnail as the pinned preview atomically
+    /// inside `ioQueue` without deleting any existing pinned preview first.
+    @discardableResult
+    func copyPersistentHDThumbToPinnedPreview(for hash: String, sync: Bool = false) -> Bool {
+        let work: () -> Bool = { [self] in
+            guard let src = self.persistentHDThumbURL(for: hash),
+                  let data = try? Data(contentsOf: src) else {
+                return false
+            }
+            let isHEIC = src.pathExtension.lowercased() == "heic"
+            let target = isHEIC ? self.pinnedPreviewHEICURL(for: hash) : self.pinnedPreviewURL(for: hash)
+            let alt = isHEIC ? self.pinnedPreviewURL(for: hash) : self.pinnedPreviewHEICURL(for: hash)
+            guard (try? data.write(to: target, options: .atomic)) != nil else {
+                return false
+            }
             try? FileManager.default.removeItem(at: alt)
+            return true
+        }
+        if sync {
+            return ioQueue.sync(execute: work)
+        } else {
+            ioQueue.async { _ = work() }
+            return false
+        }
+    }
+
+    func copyPersistentHDThumbToPinnedPreviewAsync(for hash: String) async -> Bool {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                guard let src = self.persistentHDThumbURL(for: hash),
+                      let data = try? Data(contentsOf: src) else {
+                    cont.resume(returning: false)
+                    return
+                }
+                let isHEIC = src.pathExtension.lowercased() == "heic"
+                let target = isHEIC ? self.pinnedPreviewHEICURL(for: hash) : self.pinnedPreviewURL(for: hash)
+                let alt = isHEIC ? self.pinnedPreviewURL(for: hash) : self.pinnedPreviewHEICURL(for: hash)
+                guard (try? data.write(to: target, options: .atomic)) != nil else {
+                    cont.resume(returning: false)
+                    return
+                }
+                try? FileManager.default.removeItem(at: alt)
+                cont.resume(returning: true)
+            }
         }
     }
 
     func loadPinnedPreview(for hash: String, maxPixel: Int = GalleryImageCache.hdMaxPixelSize) -> UIImage? {
         guard let url = pinnedPreviewExistingURL(for: hash) else { return nil }
-        return Self.decodeImage(fromFile: url, maxPixel: maxPixel)
+        return Self.decodeImage(fromFile: url, maxPixel: maxPixel, preferHDR: true)
     }
 
     func deletePinnedPreview(for hash: String) {
@@ -254,6 +317,36 @@ final class LocalMediaVault: @unchecked Sendable {
     ) async -> UIImage? {
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let phAsset = assets.firstObject else { return nil }
+
+        // For full-screen still review on iOS 17+, decode raw asset bytes via ImageIO with
+        // kCGImageSourceDecodeToHDR so Gain Map HDR photos match Apple Photos EDR brightness.
+        if #available(iOS 17.0, *),
+           deliveryMode == .highQualityFormat,
+           phAsset.mediaType == .image {
+            let maxPx = max(360, Int(max(targetSize.width, targetSize.height).rounded()))
+            let hdrImg: UIImage? = await withCheckedContinuation { cont in
+                let opts = PHImageRequestOptions()
+                opts.deliveryMode = .highQualityFormat
+                opts.version = .current
+                opts.isNetworkAccessAllowed = true
+                opts.isSynchronous = false
+                var resumed = false
+                PHImageManager.default().requestImageDataAndOrientation(for: phAsset, options: opts) { data, _, _, _ in
+                    if resumed { return }
+                    resumed = true
+                    guard let data else {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let decoded = GalleryImageCache.decodeImage(from: data, maxPixel: maxPx, preferHDR: true)
+                        cont.resume(returning: decoded)
+                    }
+                }
+            }
+            if let hdrImg { return hdrImg }
+        }
+
         return await withCheckedContinuation { cont in
             let opts = PHImageRequestOptions()
             opts.deliveryMode = deliveryMode
@@ -306,13 +399,15 @@ final class LocalMediaVault: @unchecked Sendable {
     // MARK: - Storage Accounting
 
     func storageBreakdown(ephemeralCacheBytes: Int64, orphanedDeletedThumbCount: Int) -> VaultStorageBreakdown {
-        VaultStorageBreakdown(
-            persistentThumbsBytes: Self.directorySize(thumbsDir),
-            vaultOriginalsBytes: Self.directorySize(originalsDir),
-            pinnedPreviewsBytes: Self.directorySize(pinnedPreviewsDir),
-            ephemeralCacheBytes: ephemeralCacheBytes,
-            orphanedDeletedThumbCount: orphanedDeletedThumbCount
-        )
+        ioQueue.sync {
+            VaultStorageBreakdown(
+                persistentThumbsBytes: Self.directorySize(thumbsDir),
+                vaultOriginalsBytes: Self.directorySize(originalsDir),
+                pinnedPreviewsBytes: Self.directorySize(pinnedPreviewsDir),
+                ephemeralCacheBytes: ephemeralCacheBytes,
+                orphanedDeletedThumbCount: orphanedDeletedThumbCount
+            )
+        }
     }
 
     private static func directorySize(_ dir: URL) -> Int64 {
@@ -330,19 +425,15 @@ final class LocalMediaVault: @unchecked Sendable {
         return total
     }
 
-    static func decodeImage(fromFile url: URL, maxPixel: Int) -> UIImage? {
+    static func decodeImage(fromFile url: URL, maxPixel: Int, preferHDR: Bool = false) -> UIImage? {
         autoreleasepool {
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-            let opts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
-            ]
-            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                return UIImage(cgImage: cg)
+            if preferHDR, #available(iOS 17.0, *) {
+                if let hdr = GalleryImageCache.decodeHDRImage(url: url, maxPixel: maxPixel) {
+                    return hdr
+                }
             }
-            return nil
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            return GalleryImageCache.decodeImage(fromSource: src, maxPixel: maxPixel, preferHDR: false)
         }
     }
 

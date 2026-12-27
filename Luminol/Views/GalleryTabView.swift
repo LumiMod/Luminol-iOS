@@ -53,7 +53,7 @@ struct GalleryTabView: View {
             }
             .navigationTitle(
                 isSelecting
-                    ? (selectedHashes.isEmpty
+                    ? (selectedAssets.isEmpty
                         ? lang.t("Select Photos", "选择照片")
                         : lang.t("\(selectedAssets.count) Selected", "已选 \(selectedAssets.count) 张"))
                     : lang.t("Gallery", "相机相册")
@@ -112,10 +112,13 @@ struct GalleryTabView: View {
                 }
             }
             .cameraDeleteConfirmation(assets: $pendingDeleteAssets, lang: lang) { toDelete in
+                guard !store.isDeletingFromCamera else { return }
                 Task {
-                    _ = await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang)
-                    isSelecting = false
-                    selectedHashes.removeAll()
+                    let deleted = await store.deleteFromCamera(assets: toDelete, mask: .all, lang: lang)
+                    if !deleted.isEmpty {
+                        isSelecting = false
+                        selectedHashes.removeAll()
+                    }
                 }
             }
             .onChange(of: store.viewMode) { _ in
@@ -136,8 +139,11 @@ struct GalleryTabView: View {
                     scrubFrameStore.frames.removeAll(keepingCapacity: false)
                 }
             }
-            .onChange(of: activeGridAssets.isEmpty) { isEmpty in
-                if isEmpty && isSelecting {
+            .onChange(of: activeGridAssets.map(\.assetHash)) { visibleIDs in
+                if !selectedHashes.isEmpty {
+                    selectedHashes.formIntersection(Set(visibleIDs))
+                }
+                if visibleIDs.isEmpty && isSelecting {
                     isSelecting = false
                     selectedHashes.removeAll()
                 }
@@ -270,17 +276,18 @@ struct GalleryTabView: View {
                             } label: {
                                 Label(lang.t("Refresh Photos", "刷新照片列表"), systemImage: "arrow.clockwise")
                             }
-                            if store.cameraSupportsLiveSync {
+                            if store.cameraSupportsStandby {
                                 Button {
-                                    store.liveAutoSync.toggle()
+                                    store.toggleCameraStandby(lang: lang)
                                 } label: {
                                     Label(
-                                        store.liveAutoSync
-                                            ? lang.t("Pause Live Auto-Update", "暂停边拍边更新")
-                                            : lang.t("Enable Live Auto-Update", "开启边拍边更新"),
-                                        systemImage: store.liveAutoSync ? "dot.radiowaves.left.and.right" : "pause.circle"
+                                        store.cameraInStandby
+                                            ? lang.t("Wake Camera Screen & Sensor", "唤醒相机屏幕与传感器")
+                                            : lang.t("Sleep Camera Screen & Sensor", "休眠相机屏幕与传感器"),
+                                        systemImage: store.cameraInStandby ? "sun.max" : "moon.zzz"
                                     )
                                 }
+                                .disabled(store.isTogglingStandby)
                             }
                             Divider()
                             if bleManager.phase.isConnected {
@@ -303,7 +310,7 @@ struct GalleryTabView: View {
                                 selectedHashes.removeAll()
                                 store.disconnect()
                             } label: {
-                                Label(lang.t("Disconnect", "断开连接"), systemImage: "wifi.slash")
+                                Label(lang.t("Disconnect Only", "仅断开连接"), systemImage: "wifi.slash")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -628,6 +635,20 @@ private struct ConnectCameraListView: View {
                 )
             }
 
+            Section {
+                Toggle(isOn: $store.sleepCameraAfterConnect) {
+                    Label(
+                        lang.t("Sleep Camera After Connect", "连接后相机休眠省电"),
+                        systemImage: "moon.zzz"
+                    )
+                }
+            } footer: {
+                Text(lang.t(
+                    "Turns off the camera screen and Live View sensor while keeping Wi-Fi active. Half-press the shutter anytime to wake.",
+                    "仅保留 Wi-Fi 传输，自动关闭相机屏幕与传感器以降温省电；半按快门可随时瞬时唤醒。"
+                ))
+            }
+
             if !store.discoveredCameras.isEmpty {
                 Section(lang.t("Nearby Cameras", "附近的相机")) {
                     ForEach(store.discoveredCameras) { cam in
@@ -800,6 +821,22 @@ struct CameraWifiControlRows: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if !galleryStore.connectionState.isConnected {
+                Button {
+                    bleManager.joinActiveCameraHotspot()
+                } label: {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Text(lang.t("Connect to Camera Hotspot", "连接相机热点"))
+                            .font(.body.weight(.semibold))
+                        Spacer(minLength: 0)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(!bleManager.phase.isConnected)
+                .padding(.vertical, 4)
+            }
             Button(role: .destructive) {
                 bleManager.stopCameraWifiOverBLE()
             } label: {
@@ -808,6 +845,7 @@ struct CameraWifiControlRows: View {
                     systemImage: "wifi.slash"
                 )
             }
+            .disabled(!bleManager.phase.isConnected)
         } else {
             Button {
                 bleManager.enableCameraWifiAndConnect()

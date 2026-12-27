@@ -683,7 +683,6 @@ private struct SettingsTabView: View {
 
     private var galleryCollectionsSection: some View {
         Section {
-            Toggle(lang.t("Live Auto-Update While Shooting", "边拍边自动更新相册"), isOn: $galleryStore.liveAutoSync)
             Toggle(lang.t("Auto-Copy on Favorite", "收藏时自动拷贝副本"), isOn: $galleryStore.autoCopyOnFavorite)
             if galleryStore.autoCopyOnFavorite {
                 Picker(lang.t("Auto-Copy Format", "自动拷贝格式"), selection: $galleryStore.autoCopyPreferRAW) {

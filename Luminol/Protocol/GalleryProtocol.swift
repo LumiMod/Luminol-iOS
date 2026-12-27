@@ -39,6 +39,7 @@ enum GalleryProtocol {
         case ping       = 0x09
         case delete     = 0x0A
         case pollStatus = 0x0B
+        case setStandby = 0x0C
     }
 
     // Response / Event types (Camera -> iOS)
@@ -54,6 +55,7 @@ enum GalleryProtocol {
         case pong       = 0x89
         case delete     = 0x8A
         case status     = 0x8B
+        case standby    = 0x8C
         case error      = 0xFF
     }
 
@@ -85,6 +87,7 @@ enum GalleryProtocol {
         static let shotSettling = StatusFlags(rawValue: 1 << 0)
         static let scanActive   = StatusFlags(rawValue: 1 << 1)
         static let busy         = StatusFlags(rawValue: 1 << 2)
+        static let standby      = StatusFlags(rawValue: 1 << 3)
     }
 
     struct StatusResponse: Equatable {
@@ -96,6 +99,7 @@ enum GalleryProtocol {
         var isShotSettling: Bool { (flags & StatusFlags.shotSettling.rawValue) != 0 }
         var isScanActive: Bool   { (flags & StatusFlags.scanActive.rawValue) != 0 }
         var isBusy: Bool         { (flags & StatusFlags.busy.rawValue) != 0 }
+        var isStandby: Bool      { (flags & StatusFlags.standby.rawValue) != 0 }
     }
 
     enum AssetKind: UInt8 {
@@ -114,6 +118,7 @@ enum GalleryProtocol {
         let rawValue: UInt32
         static let useBUDP      = ClientFlags(rawValue: 1 << 0)
         static let reqHighSpeed = ClientFlags(rawValue: 1 << 1)
+        static let enterStandby = ClientFlags(rawValue: 1 << 2)
     }
 
     struct Capabilities: OptionSet {
@@ -126,6 +131,7 @@ enum GalleryProtocol {
         static let exifGPS    = Capabilities(rawValue: 1 << 5)
         static let delete     = Capabilities(rawValue: 1 << 6)
         static let liveSync   = Capabilities(rawValue: 1 << 7)
+        static let standby    = Capabilities(rawValue: 1 << 8)
     }
 
     struct ExifFlags: OptionSet {
@@ -166,6 +172,15 @@ enum GalleryProtocol {
         var supportsLiveSync: Bool {
             (capabilities & Capabilities.liveSync.rawValue) != 0
         }
+        var supportsStandby: Bool {
+            (capabilities & Capabilities.standby.rawValue) != 0
+        }
+    }
+
+    struct StandbyResponse: Equatable {
+        let status: UInt8
+        let inStandby: Bool
+        let pwrErrCode: UInt8
     }
 
     struct DeleteResponse: Equatable {
@@ -310,6 +325,19 @@ enum GalleryProtocol {
         Data([highSpeed ? 1 : 0, 0, 0, 0])
     }
 
+    static func encodeSetStandbyPayload(enabled: Bool) -> Data {
+        Data([enabled ? 1 : 0, 0, 0, 0])
+    }
+
+    static func decodeStandbyResponse(_ data: Data) -> StandbyResponse? {
+        guard data.count >= 4 else { return nil }
+        return StandbyResponse(
+            status: data[data.startIndex + 0],
+            inStandby: data[data.startIndex + 1] != 0,
+            pwrErrCode: data[data.startIndex + 2]
+        )
+    }
+
     /// Encodes a 44-byte verified delete request matching `s5_gal_proto.h`:
     /// [0..3] obj_id | [4] slot_idx | [5] delete_mask | [6] media_type | [7] rsv
     /// [8..11] jpg_size | [12..15] raw_size | [16..23] dir[8] | [24..39] stem[16] | [40..43] rsv2
@@ -395,8 +423,10 @@ enum GalleryProtocol {
             let slotIndex = Int(data[data.startIndex + off + 19])
             let mediaType = CameraMediaType(rawValue: data[data.startIndex + off + 20]) ?? .jpeg
             let flags = data[data.startIndex + off + 21]
-            let stem = readCString(data, at: off + 24, maxLen: 16)
-            let dirName = readCString(data, at: off + 40, maxLen: 8)
+            let rawStem = readCString(data, at: off + 24, maxLen: 16)
+            let rawDirName = readCString(data, at: off + 40, maxLen: 8)
+            let stem = sanitizePathComponent(rawStem)
+            let dirName = sanitizePathComponent(rawDirName)
 
             let safeYear = (2000...2099).contains(year) ? year : 2026
             let safeMonth = (1...12).contains(month) ? month : 1
@@ -598,5 +628,18 @@ enum GalleryProtocol {
             bytes.append(b)
         }
         return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Strips path separators and traversal segments from camera-supplied directory/stem names.
+    static func sanitizePathComponent(_ raw: String) -> String {
+        let filtered = raw.map { ch -> Character in
+            if ch == "/" || ch == "\\" || ch == "\0" { return "_" }
+            return ch
+        }
+        var s = String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.contains("..") {
+            s = s.replacingOccurrences(of: "..", with: "_")
+        }
+        return (s.isEmpty || s == ".") ? "UNKNOWN" : s
     }
 }
