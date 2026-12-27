@@ -223,7 +223,7 @@ struct PhotoViewerView: View {
                 Image(systemName: "xmark")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
-                    .padding(10)
+                    .frame(width: 38, height: 38)
                     .background(.ultraThinMaterial)
                     .clipShape(Circle())
             }
@@ -321,7 +321,7 @@ struct PhotoViewerView: View {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(10)
+                        .frame(width: 38, height: 38)
                         .background(.ultraThinMaterial)
                         .clipShape(Circle())
                 }
@@ -385,6 +385,7 @@ struct PhotoViewerView: View {
                     VStack(spacing: 4) {
                         Image(systemName: currentMeta?.hasGPS == true ? "info.circle.fill" : "info.circle")
                             .font(.title3)
+                            .frame(height: 24)
                         Text(lang.t("Info", "参数"))
                             .font(.caption2)
                     }
@@ -411,6 +412,7 @@ struct PhotoViewerView: View {
                                     .offset(x: 12, y: -10)
                             }
                         }
+                        .frame(height: 24)
                         Text(isFav ? lang.t("Favorited", "已收藏") : lang.t("Favorite", "收藏"))
                             .font(.caption2)
                             .foregroundStyle(.white)
@@ -428,6 +430,7 @@ struct PhotoViewerView: View {
                         Image(systemName: isSaved ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                             .font(.title3)
                             .foregroundStyle(isSaved ? .green : .white)
+                            .frame(height: 24)
                         Text(isSaved ? lang.t("Saved", "已保存") : lang.t("Download", "下载"))
                             .font(.caption2)
                             .foregroundStyle(.white)
@@ -456,12 +459,17 @@ struct PhotoViewerView: View {
                     }
                 } label: {
                     VStack(spacing: 4) {
-                        if isPreparingShare {
-                            ProgressView().tint(.white)
-                        } else {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.title3)
+                        Group {
+                            if isPreparingShare {
+                                ProgressView()
+                                    .scaleEffect(0.85)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.title3)
+                            }
                         }
+                        .frame(height: 24)
                         Text(lang.t("Share", "分享"))
                             .font(.caption2)
                     }
@@ -479,6 +487,7 @@ struct PhotoViewerView: View {
                             Image(systemName: "trash")
                                 .font(.title3)
                                 .foregroundStyle(currentAsset?.isProtected == true ? .gray : .red)
+                                .frame(height: 24)
                             Text(lang.t("Delete", "删相机"))
                                 .font(.caption2)
                                 .foregroundStyle(.white)

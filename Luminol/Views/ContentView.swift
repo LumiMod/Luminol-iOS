@@ -263,29 +263,33 @@ private struct SyncTabView: View {
                 LabeledContent(lang.t("Location", "当前坐标")) {
                     Text(formatCoordinates(loc.coordinate))
                         .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
                 LabeledContent(lang.t("Altitude / Accuracy", "海拔 / 精度")) {
                     let altText = (loc.verticalAccuracy >= 0) ? "\(Int(loc.altitude.rounded())) m" : "-- m"
                     Text("\(altText)  (±\(Int(loc.horizontalAccuracy.rounded())) m)")
                         .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
             } else {
-                LabeledContent(
-                    lang.t("Location", "当前坐标"),
-                    value: manager.phase.isConnected
-                        ? lang.t("Acquiring GPS...", "正在获取定位...")
-                        : lang.t("Idle (0% drain)", "已待机（零耗电）")
-                )
+                LabeledContent(lang.t("Location", "当前坐标")) {
+                    Text(manager.phase.isConnected
+                         ? lang.t("Acquiring GPS...", "正在获取定位...")
+                         : lang.t("Idle (0% drain)", "已待机（零耗电）"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if let st = manager.cameraStatus {
                 LabeledContent(lang.t("Camera Location", "相机定位状态")) {
                     HStack(spacing: 6) {
                         Text(st.flags.contains(.hasFix) ? lang.t("Active", "有效") : lang.t("Empty", "空"))
+                            .font(.subheadline)
                             .foregroundStyle(st.flags.contains(.hasFix) ? .green : .secondary)
                         if let age = st.fixAgeSeconds {
                             Text("(\(age)s)")
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -435,7 +439,7 @@ private struct SyncTabView: View {
 
     private var debugLogSection: some View {
         Section {
-            HStack {
+            HStack(spacing: 10) {
                 Button {
                     UIPasteboard.general.string = manager.exportLogsText()
                     copiedBanner = true
@@ -448,7 +452,7 @@ private struct SyncTabView: View {
                         copiedBanner ? lang.t("Copied!", "已复制！") : lang.t("Copy Debug Dump", "复制完整调试日志"),
                         systemImage: copiedBanner ? "checkmark" : "doc.on.doc"
                     )
-                    .font(.caption)
+                    .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -459,7 +463,7 @@ private struct SyncTabView: View {
                     manager.clearLogs()
                 } label: {
                     Text(lang.t("Clear", "清空"))
-                        .font(.caption)
+                        .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -545,6 +549,7 @@ private struct SettingsTabView: View {
         NavigationStack {
             List {
                 cameraPermissionsSection
+                cameraWifiTransferSection
                 galleryCollectionsSection
                 galleryCacheSection
                 appearanceLanguageSection
@@ -623,12 +628,14 @@ private struct SettingsTabView: View {
         Section(lang.t("Camera & Permissions", "相机与权限")) {
             LabeledContent(lang.t("Saved Camera", "已保存相机")) {
                 Text(manager.savedCameraName ?? lang.t("None", "无"))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
             LabeledContent(lang.t("Location Permission", "定位权限")) {
                 HStack(spacing: 8) {
                     Text(LocationSyncService.authLabel(manager.locationAuth, in: lang))
+                        .font(.subheadline)
                         .foregroundStyle(manager.locationAuth == .authorizedAlways ? .green : .orange)
                     if manager.locationAuth != .authorizedAlways {
                         Button(
@@ -639,7 +646,7 @@ private struct SettingsTabView: View {
                             manager.requestLocationPermission()
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -648,9 +655,29 @@ private struct SettingsTabView: View {
                 Button(role: .destructive) {
                     showForgetConfirm = true
                 } label: {
-                    Label(lang.t("Forget Saved Camera", "忘记已保存相机"), systemImage: "trash")
+                    Text(lang.t("Forget Saved Camera", "忘记已保存相机"))
                 }
             }
+        }
+    }
+
+    private var cameraWifiTransferSection: some View {
+        Section {
+            Toggle(lang.t("5 GHz Camera Hotspot", "使用 5G 相机热点"), isOn: $manager.prefer5GHzHotspot)
+            Toggle(
+                lang.t("High-Speed Wireless Transfer", "高速无线传输"),
+                isOn: Binding(
+                    get: { galleryStore.preferHighSpeed },
+                    set: { galleryStore.setHighSpeedMode($0) }
+                )
+            )
+        } header: {
+            Text(lang.t("Camera Wi-Fi & Transfer", "相机热点与传输"))
+        } footer: {
+            Text(lang.t(
+                "5 GHz is enabled by default for faster photo transfers. Turn it off to use 2.4 GHz if your environment has interference (applies on next hotspot start). High-speed transfer accelerates preview loading and downloads.",
+                "默认开启 5G 相机热点以获得更快的传输速率；如遇环境干扰可关闭改用 2.4G（下次开启热点生效）。高速无线传输可提升预览加载与原图下载速度。"
+            ))
         }
     }
 
@@ -716,27 +743,24 @@ private struct SettingsTabView: View {
                 Button(role: .destructive) {
                     galleryStore.cleanOrphanedDeletedThumbnails()
                 } label: {
-                    Label(
-                        lang.t(
-                            "Clean Deleted-Camera Thumbnails (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))",
-                            "清理已删相机孤立缩略图 (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))"
-                        ),
-                        systemImage: "sparkles"
-                    )
+                    Text(lang.t(
+                        "Clean Deleted-Camera Thumbnails (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))",
+                        "清理已删相机孤立缩略图 (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))"
+                    ))
                 }
             }
 
             Button(role: .destructive) {
                 showClearCacheConfirm = true
             } label: {
-                Label(lang.t("Clear Temporary Previews", "清空临时预览缓存"), systemImage: "trash")
+                Text(lang.t("Clear Temporary Previews", "清空临时预览缓存"))
             }
             .disabled(galleryStore.storageBreakdown.ephemeralCacheBytes == 0)
 
             Button(role: .destructive) {
                 showClearThumbsConfirm = true
             } label: {
-                Label(lang.t("Clear Browsing Thumbnails", "清除浏览缩略图"), systemImage: "photo.badge.minus")
+                Text(lang.t("Clear Browsing Thumbnails", "清除浏览缩略图"))
             }
             .disabled(galleryStore.storageBreakdown.persistentThumbsBytes == 0)
         } header: {
@@ -772,9 +796,8 @@ private struct SettingsTabView: View {
                     copyResetWork = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
                 } label: {
-                    Label(
-                        copiedBanner ? lang.t("Copied Debug Dump!", "已复制调试日志！") : lang.t("Copy Debug Dump", "复制完整调试日志"),
-                        systemImage: copiedBanner ? "checkmark" : "doc.on.doc"
+                    Text(
+                        copiedBanner ? lang.t("Copied Debug Dump!", "已复制调试日志！") : lang.t("Copy Debug Dump", "复制完整调试日志")
                     )
                 }
             }
@@ -791,8 +814,16 @@ private struct SettingsTabView: View {
     private var aboutSection: some View {
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         return Section(lang.t("About", "关于")) {
-            LabeledContent(lang.t("Version", "版本"), value: appVer)
-            LabeledContent(lang.t("Camera", "支持机型"), value: "LUMIX DC-S5 / S5D")
+            LabeledContent(lang.t("Version", "版本")) {
+                Text(appVer)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent(lang.t("Camera", "支持机型")) {
+                Text("LUMIX DC-S5 / S5D")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

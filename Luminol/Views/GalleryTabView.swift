@@ -26,18 +26,6 @@ struct GalleryTabView: View {
 
     private var lang: AppLanguage { bleManager.appLanguage }
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2)
-    ]
-
-    private static let dayHeaderFmt: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
     private var activeGridAssets: [LibraryAsset] {
         switch store.viewMode {
         case .allPhotos: return store.allPhotosDisplayAssets
@@ -63,7 +51,13 @@ struct GalleryTabView: View {
                     libraryMainBody
                 }
             }
-            .navigationTitle(lang.t("Gallery", "相机相册"))
+            .navigationTitle(
+                isSelecting
+                    ? (selectedHashes.isEmpty
+                        ? lang.t("Select Photos", "选择照片")
+                        : lang.t("\(selectedAssets.count) Selected", "已选 \(selectedAssets.count) 张"))
+                    : lang.t("Gallery", "相机相册")
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { galleryToolbar }
             .overlay(alignment: .bottom) {
@@ -79,21 +73,6 @@ struct GalleryTabView: View {
                     }
                     if let dl = store.downloadTask {
                         batchDownloadBar(dl)
-                    } else if isSelecting && store.viewMode != .collections {
-                        if selectedHashes.isEmpty {
-                            Text(lang.t(
-                                "Tap or hold & drag to select photos",
-                                "轻点选择，或按住片刻滑动批量选择"
-                            ))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                        } else {
-                            selectionActionBar
-                        }
                     }
                 }
                 .padding(.bottom, 10)
@@ -157,6 +136,12 @@ struct GalleryTabView: View {
                     scrubFrameStore.frames.removeAll(keepingCapacity: false)
                 }
             }
+            .onChange(of: activeGridAssets.isEmpty) { isEmpty in
+                if isEmpty && isSelecting {
+                    isSelecting = false
+                    selectedHashes.removeAll()
+                }
+            }
             .onAppear {
                 store.startAutoDiscoveryLoop()
             }
@@ -168,9 +153,15 @@ struct GalleryTabView: View {
 
     // MARK: - Toolbar
 
+    private var isGalleryConnecting: Bool {
+        if bleManager.wifiJoinPhase.isBusy { return true }
+        if case .connecting = store.connectionState { return true }
+        return false
+    }
+
     @ToolbarContentBuilder
     private var galleryToolbar: some ToolbarContent {
-        if !shouldShowFullScreenConnect && store.viewMode != .collections && !activeGridAssets.isEmpty {
+        if !shouldShowFullScreenConnect && store.viewMode != .collections && (isSelecting || !activeGridAssets.isEmpty) {
             ToolbarItem(placement: .topBarLeading) {
                 HStack(spacing: 12) {
                     Button(isSelecting ? lang.t("Cancel", "取消") : lang.t("Select", "选择")) {
@@ -187,74 +178,137 @@ struct GalleryTabView: View {
                                 selectedHashes = allHashes
                             }
                         }
-                        .font(.subheadline)
                     }
                 }
             }
         }
 
-        if store.connectionState.isConnected {
+        if isSelecting && store.viewMode != .collections {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        Task { await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang) }
+                        store.downloadAndSave(assets: selectedAssets, format: .jpg, lang: lang)
+                        isSelecting = false
+                        selectedHashes.removeAll()
                     } label: {
-                        Label(lang.t("Refresh Photos", "刷新照片列表"), systemImage: "arrow.clockwise")
+                        Label(lang.t("Download JPG", "下载 JPG"), systemImage: "arrow.down.circle")
                     }
-                    Button {
-                        store.toggleHighSpeedMode()
-                    } label: {
-                        Label(lang.t("High-Speed Transfer", "切换高速传输"), systemImage: "bolt.circle")
-                    }
-                    if store.cameraSupportsLiveSync {
+                    if selectedAssets.contains(where: { $0.mediaType == .rawJpeg }) {
                         Button {
-                            store.liveAutoSync.toggle()
+                            store.downloadAndSave(assets: selectedAssets, format: .jpgAndRaw, lang: lang)
+                            isSelecting = false
+                            selectedHashes.removeAll()
                         } label: {
-                            Label(
-                                store.liveAutoSync
-                                    ? lang.t("Pause Live Auto-Update", "暂停边拍边更新")
-                                    : lang.t("Enable Live Auto-Update", "开启边拍边更新"),
-                                systemImage: store.liveAutoSync ? "dot.radiowaves.left.and.right" : "pause.circle"
-                            )
+                            Label(lang.t("Download JPG + RAW", "下载 JPG + RAW"), systemImage: "square.stack.3d.down.right")
+                        }
+                    }
+                    if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
+                        Button {
+                            store.downloadAndSave(assets: selectedAssets, format: .rawOnly, lang: lang)
+                            isSelecting = false
+                            selectedHashes.removeAll()
+                        } label: {
+                            Label(lang.t("Download RAW (.RW2)", "仅下载 RAW (.RW2)"), systemImage: "doc.badge.arrow.up")
                         }
                     }
                     Divider()
-                    if bleManager.phase.isConnected {
-                        let isSTA = (bleManager.cameraWifiStatus?.state == .staReady)
-                        Button(role: .destructive) {
-                            isSelecting = false
-                            selectedHashes.removeAll()
-                            bleManager.stopCameraWifiOverBLE()
-                        } label: {
-                            Label(
-                                isSTA
-                                    ? lang.t("Disconnect & Stop Camera Album", "断开并停止相机无线相册")
-                                    : lang.t("Disconnect & Turn Off Camera Wi-Fi", "断开并关闭相机 Wi-Fi（省电）"),
-                                systemImage: "power"
-                            )
-                        }
-                    }
-                    Button(role: .destructive) {
+                    Button {
+                        store.addAssets(selectedAssets, toCollection: PhotoCollection.favoritesID, lang: lang)
                         isSelecting = false
                         selectedHashes.removeAll()
-                        store.disconnect()
                     } label: {
-                        Label(lang.t("Disconnect", "断开连接"), systemImage: "wifi.slash")
+                        Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart")
+                    }
+                    Button {
+                        collectionSheetAssets = selectedAssets
+                    } label: {
+                        Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
+                    }
+                    if store.connectionState.isConnected && store.cameraSupportsDelete &&
+                        selectedAssets.contains(where: { store.isAssetLiveOnCamera($0.assetHash) }) {
+                        Divider()
+                        Button(role: .destructive) {
+                            pendingDeleteAssets = selectedAssets.filter { store.isAssetLiveOnCamera($0.assetHash) }
+                        } label: {
+                            Label(lang.t("Delete from Camera", "删除相机原片"), systemImage: "trash")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .disabled(selectedAssets.isEmpty)
             }
-        } else {
+        } else if !shouldShowFullScreenConnect {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    if shouldShowFullScreenConnect {
-                        store.discoverCameras()
-                    } else {
+                HStack(spacing: 12) {
+                    Button {
                         showConnectSheet = true
+                    } label: {
+                        if isGalleryConnecting {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                        } else if store.connectionState.isConnected {
+                            Image(systemName: "wifi")
+                                .foregroundStyle(.green)
+                        } else {
+                            Image(systemName: "wifi.slash")
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                } label: {
-                    Label(lang.t("Connect", "连接"), systemImage: "wifi")
+                    .accessibilityLabel(
+                        isGalleryConnecting
+                            ? lang.t("Connecting", "正在连接")
+                            : (store.connectionState.isConnected
+                                ? lang.t("Connected", "已连接")
+                                : lang.t("Disconnected", "未连接"))
+                    )
+
+                    if store.connectionState.isConnected {
+                        Menu {
+                            Button {
+                                Task { await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang) }
+                            } label: {
+                                Label(lang.t("Refresh Photos", "刷新照片列表"), systemImage: "arrow.clockwise")
+                            }
+                            if store.cameraSupportsLiveSync {
+                                Button {
+                                    store.liveAutoSync.toggle()
+                                } label: {
+                                    Label(
+                                        store.liveAutoSync
+                                            ? lang.t("Pause Live Auto-Update", "暂停边拍边更新")
+                                            : lang.t("Enable Live Auto-Update", "开启边拍边更新"),
+                                        systemImage: store.liveAutoSync ? "dot.radiowaves.left.and.right" : "pause.circle"
+                                    )
+                                }
+                            }
+                            Divider()
+                            if bleManager.phase.isConnected {
+                                let isSTA = (bleManager.cameraWifiStatus?.state == .staReady)
+                                Button(role: .destructive) {
+                                    isSelecting = false
+                                    selectedHashes.removeAll()
+                                    bleManager.stopCameraWifiOverBLE()
+                                } label: {
+                                    Label(
+                                        isSTA
+                                            ? lang.t("Disconnect & Stop Camera Album", "断开并停止相机无线相册")
+                                            : lang.t("Disconnect & Turn Off Camera Wi-Fi", "断开并关闭相机 Wi-Fi（省电）"),
+                                        systemImage: "power"
+                                    )
+                                }
+                            }
+                            Button(role: .destructive) {
+                                isSelecting = false
+                                selectedHashes.removeAll()
+                                store.disconnect()
+                            } label: {
+                                Label(lang.t("Disconnect", "断开连接"), systemImage: "wifi.slash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
                 }
             }
         }
@@ -270,6 +324,7 @@ struct GalleryTabView: View {
             case .allPhotos:
                 photoGridSection(
                     assets: store.allPhotosDisplayAssets,
+                    groups: store.allPhotosDateGroups,
                     emptyIcon: "photo.on.rectangle.angled",
                     emptyText: store.connectionState.isConnected
                         ? lang.t("No matching photos", "暂无符合条件的照片")
@@ -278,6 +333,7 @@ struct GalleryTabView: View {
             case .downloaded:
                 photoGridSection(
                     assets: store.downloadedAssets,
+                    groups: store.downloadedDateGroups,
                     emptyIcon: "arrow.down.circle",
                     emptyText: lang.t(
                         "No downloaded or copied photos yet.\nTap Download or Favorite a photo to keep it offline.",
@@ -292,84 +348,6 @@ struct GalleryTabView: View {
 
     private var statusAndModeHeader: some View {
         VStack(spacing: 8) {
-            // Compact Online / Offline Status Strip + Inline Camera 5G Hotspot Switch
-            if case .connected(let host, let model, _, let highSpeed) = store.connectionState {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 8, height: 8)
-                    Text(bleManager.debugMode ? "\(model) · \(host)" : model)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    if store.activeBackgroundCopyHash != nil {
-                        HStack(spacing: 4) {
-                            ProgressView().scaleEffect(0.55)
-                            Text(lang.t("Copying", "拷贝中"))
-                                .font(.system(size: 10, weight: .medium))
-                        }
-                        .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if store.liveAutoSync && store.cameraSupportsLiveSync {
-                        Label(lang.t("Live", "实时"), systemImage: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.18))
-                            .foregroundStyle(.blue)
-                            .clipShape(Capsule())
-                    }
-                    if highSpeed {
-                        Label(lang.t("Fast", "高速"), systemImage: "bolt.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.18))
-                            .foregroundStyle(.green)
-                            .clipShape(Capsule())
-                    }
-                    if bleManager.debugMode && store.lastSpeedMBps > 0.1 {
-                        Text(String(format: "%.1f MB/s", store.lastSpeedMBps))
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-            } else if let found = store.discoveredCameras.first, !bleManager.wifiJoinPhase.isBusy {
-                Button {
-                    store.connect(to: found.host, port: found.tcpPort)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "camera.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.green)
-                        Text(lang.t(
-                            "\(found.name) nearby · Tap to connect",
-                            "发现 \(found.name) · 点击连接"
-                        ))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color(UIColor.secondarySystemGroupedBackground))
-                }
-                .buttonStyle(.plain)
-            }
-
-            // Dedicated Camera 5G Hotspot Switch Bar directly on the Gallery page
-            GalleryHotspotSwitchBar(
-                bleManager: bleManager,
-                galleryStore: store,
-                lang: lang,
-                onTapManualConnect: { showConnectSheet = true }
-            )
-
             // Primary 3-Mode Switcher: All / Downloaded / Collections
             Picker("Mode", selection: $store.viewMode) {
                 ForEach(GalleryViewMode.allCases) { mode in
@@ -378,6 +356,7 @@ struct GalleryTabView: View {
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 12)
+            .padding(.top, 6)
 
             // Secondary filter row
             if store.viewMode == .allPhotos && store.connectionState.isConnected && store.hasBothSlots {
@@ -404,7 +383,12 @@ struct GalleryTabView: View {
     }
 
     @ViewBuilder
-    private func photoGridSection(assets: [LibraryAsset], emptyIcon: String, emptyText: String) -> some View {
+    private func photoGridSection(
+        assets: [LibraryAsset],
+        groups: [PhotoDateGroup],
+        emptyIcon: String,
+        emptyText: String
+    ) -> some View {
         if store.isLoadingList && assets.isEmpty && store.viewMode == .allPhotos {
             Spacer()
             ProgressView(lang.t("Loading camera catalog...", "正在加载相机相册目录..."))
@@ -423,23 +407,14 @@ struct GalleryTabView: View {
             }
             Spacer()
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(groupByDate(assets), id: \.dateTitle) { group in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(group.dateTitle)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text("\(group.items.count)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.top, 4)
+            GeometryReader { outerGeo in
+                let cellSize = max(1, floor((outerGeo.size.width - 4) / 3))
+                let exactColumns = Array(repeating: GridItem(.fixed(cellSize), spacing: 2), count: 3)
 
-                            LazyVGrid(columns: gridColumns, spacing: 2) {
+                ScrollView {
+                    LazyVGrid(columns: exactColumns, alignment: .leading, spacing: 2) {
+                        ForEach(groups) { group in
+                            Section {
                                 ForEach(group.items) { asset in
                                     LibraryGridCell(
                                         asset: asset,
@@ -447,8 +422,10 @@ struct GalleryTabView: View {
                                         isLiveOnCamera: store.isAssetLiveOnCamera(asset.assetHash),
                                         isCopyingToVault: store.activeBackgroundCopyHash == asset.assetHash,
                                         isSelecting: isSelecting,
-                                        isSelected: selectedHashes.contains(asset.assetHash)
+                                        isSelected: selectedHashes.contains(asset.assetHash),
+                                        fixedSize: cellSize
                                     )
+                                    .equatable()
                                     .onAppear {
                                         store.requestThumbnailIfNeeded(for: asset)
                                     }
@@ -468,24 +445,37 @@ struct GalleryTabView: View {
                                         gridContextMenu(for: asset)
                                     }
                                 }
+                            } header: {
+                                HStack {
+                                    Text(group.dateTitle)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(group.items.count)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                                .frame(height: 28, alignment: .bottom)
                             }
                         }
                     }
-                }
-                .padding(.bottom, 84)
-                .onPreferenceChange(GridScrubFramesKey.self) { scrubFrameStore.frames = $0 }
-                .background(
-                    ScrollViewScrubBridge(
-                        isEnabled: isSelecting,
-                        orderedHashes: assets.map(\.assetHash),
-                        frameStore: scrubFrameStore,
-                        selectedHashes: $selectedHashes
+                    .padding(.bottom, 20)
+                    .onPreferenceChange(GridScrubFramesKey.self) { scrubFrameStore.frames = $0 }
+                    .background(
+                        ScrollViewScrubBridge(
+                            isEnabled: isSelecting,
+                            orderedHashes: isSelecting ? assets.map(\.assetHash) : [],
+                            frameStore: scrubFrameStore,
+                            selectedHashes: $selectedHashes
+                        )
                     )
-                )
-            }
-            .refreshable {
-                if store.connectionState.isConnected {
-                    await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang)
+                }
+                .refreshable {
+                    if store.connectionState.isConnected {
+                        await store.reloadCatalog(forceRescan: true, isUserRefresh: true, lang: lang)
+                    }
                 }
             }
         }
@@ -546,105 +536,7 @@ struct GalleryTabView: View {
         }
     }
 
-    private func groupByDate(_ assets: [LibraryAsset]) -> [(dateTitle: String, items: [LibraryAsset])] {
-        var order: [String] = []
-        var dict: [String: [LibraryAsset]] = [:]
-        for a in assets {
-            let key = Self.dayHeaderFmt.string(from: a.captureDate)
-            if dict[key] == nil {
-                order.append(key)
-                dict[key] = []
-            }
-            dict[key]?.append(a)
-        }
-        return order.map { ($0, dict[$0] ?? []) }
-    }
-
-    // MARK: - Selection & Batch Download Bars
-
-    private var selectionActionBar: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text(lang.t("\(selectedAssets.count) selected", "已选 \(selectedAssets.count) 张"))
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                if selectedAssets.contains(where: { $0.mediaType.hasRAW }) {
-                    Menu {
-                        Button(lang.t("Download JPG + RAW", "下载 JPG + RAW")) {
-                            store.downloadAndSave(assets: selectedAssets, format: .jpgAndRaw, lang: lang)
-                            isSelecting = false
-                            selectedHashes.removeAll()
-                        }
-                        Button(lang.t("Download RAW Only", "仅下载 RAW (.RW2)")) {
-                            store.downloadAndSave(assets: selectedAssets, format: .rawOnly, lang: lang)
-                            isSelecting = false
-                            selectedHashes.removeAll()
-                        }
-                    } label: {
-                        Label(lang.t("RAW Options", "RAW 格式"), systemImage: "ellipsis.circle")
-                            .font(.caption.weight(.medium))
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                // 1. Batch Download (default 1-tap JPG, zero prompt!)
-                Button {
-                    store.downloadAndSave(assets: selectedAssets, format: .jpg, lang: lang)
-                    isSelecting = false
-                    selectedHashes.removeAll()
-                } label: {
-                    Label(lang.t("Download", "下载"), systemImage: "arrow.down.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                // 2. Batch Add to Favorites / Collection
-                Menu {
-                    Button {
-                        store.addAssets(selectedAssets, toCollection: PhotoCollection.favoritesID, lang: lang)
-                        isSelecting = false
-                        selectedHashes.removeAll()
-                    } label: {
-                        Label(lang.t("Add to Favorites", "加入个人收藏"), systemImage: "heart.fill")
-                    }
-                    Button {
-                        collectionSheetAssets = selectedAssets
-                    } label: {
-                        Label(lang.t("Add to Collection...", "放入收藏集..."), systemImage: "folder.badge.plus")
-                    }
-                } label: {
-                    Label(lang.t("Collect", "收藏夹"), systemImage: "heart.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                // 3. Batch Delete from Camera (2-step confirmed!)
-                if store.connectionState.isConnected && store.cameraSupportsDelete &&
-                    selectedAssets.contains(where: { store.isAssetLiveOnCamera($0.assetHash) }) {
-                    Button(role: .destructive) {
-                        pendingDeleteAssets = selectedAssets.filter { store.isAssetLiveOnCamera($0.assetHash) }
-                    } label: {
-                        Label(lang.t("Delete", "删除"), systemImage: "trash.fill")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .controlSize(.small)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal, 12)
-    }
+    // MARK: - Batch Download Bar
 
     private func batchDownloadBar(_ dl: GalleryDownloadTaskState) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -693,8 +585,8 @@ private struct ConnectCameraListView: View {
                         Text(lang.t("Wireless Camera Album", "相机无线相册"))
                             .font(.headline)
                         Text(lang.t(
-                            "Wake camera 5 GHz Wi-Fi over Bluetooth with one tap, or join the camera hotspot / same Wi-Fi manually.",
-                            "可直接通过蓝牙一键开启相机 5G Wi-Fi 并自动连接，或手动在相机中开启无线相册后连接。"
+                            "Enable your camera's hotspot over Bluetooth to browse and download photos wirelessly.",
+                            "通过蓝牙开启相机热点，一键自动连入无线相册。"
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -703,7 +595,7 @@ private struct ConnectCameraListView: View {
                 .padding(.vertical, 4)
             }
 
-            Section(lang.t("Camera 5 GHz Hotspot", "相机 5G 热点")) {
+            Section(lang.t("Camera Hotspot", "相机热点")) {
                 if !bleManager.phase.isConnected {
                     HStack(spacing: 10) {
                         Image(systemName: "antenna.radiowaves.left.and.right")
@@ -712,8 +604,8 @@ private struct ConnectCameraListView: View {
                             Text(lang.t("Bluetooth Not Connected", "蓝牙未连接相机"))
                                 .font(.subheadline.weight(.medium))
                             Text(lang.t(
-                                "Connect your camera in the Sync tab to switch on its 5 GHz hotspot here.",
-                                "在「同步」页连上相机蓝牙后，即可在此直接开关相机 5G 热点并自动连接。"
+                                "Connect your camera in the Sync tab to enable its hotspot here.",
+                                "在「同步」页连接相机蓝牙后，即可在此一键开启相机热点。"
                             ))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -736,27 +628,8 @@ private struct ConnectCameraListView: View {
                 )
             }
 
-            Section(lang.t("Nearby Cameras", "附近的相机")) {
-                if store.connectionState == .discovering {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(lang.t("Searching for cameras...", "正在搜索附近的相机..."))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if store.discoveredCameras.isEmpty {
-                    HStack {
-                        Text(lang.t("No cameras found yet", "暂未发现相机"))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button(lang.t("Retry", "重新搜索")) {
-                            store.discoverCameras()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                } else {
+            if !store.discoveredCameras.isEmpty {
+                Section(lang.t("Nearby Cameras", "附近的相机")) {
                     ForEach(store.discoveredCameras) { cam in
                         Button {
                             store.connect(to: cam.host, port: cam.tcpPort)
@@ -770,22 +643,6 @@ private struct ConnectCameraListView: View {
                                     Text(cam.name)
                                         .font(.headline)
                                         .foregroundStyle(.primary)
-                                    let totalPhotos = cam.sd1Count + cam.sd2Count
-                                    if cam.sd2Count > 0 {
-                                        Text(lang.t(
-                                            "Card 1: \(cam.sd1Count) · Card 2: \(cam.sd2Count)",
-                                            "卡槽 1：\(cam.sd1Count) 张 · 卡槽 2：\(cam.sd2Count) 张"
-                                        ))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    } else {
-                                        Text(lang.t(
-                                            "\(totalPhotos) photos on camera",
-                                            "相机内共 \(totalPhotos) 张照片"
-                                        ))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    }
                                     if bleManager.debugMode {
                                         Text("\(cam.host):\(cam.tcpPort)")
                                             .font(.system(.caption2, design: .monospaced))
@@ -799,41 +656,6 @@ private struct ConnectCameraListView: View {
                             }
                             .padding(.vertical, 2)
                         }
-                    }
-                }
-            }
-
-            Section(lang.t("Other Ways to Connect", "其他连接方式")) {
-                Button {
-                    store.connect(to: GalleryProtocol.defaultAPHost)
-                } label: {
-                    Label(
-                        lang.t("Connect Camera Hotspot", "连接相机直连热点"),
-                        systemImage: "personalhotspot"
-                    )
-                }
-
-                HStack {
-                    TextField(lang.t("Camera IP Address", "输入相机地址"), text: $store.manualHost)
-                        .keyboardType(.numbersAndPunctuation)
-                        .font(.system(.body, design: .monospaced))
-                        .autocorrectionDisabled()
-                    Button(lang.t("Connect", "连接")) {
-                        store.connect(to: store.manualHost)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-
-                Toggle(isOn: $store.preferHighSpeed) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(lang.t("High-Speed Transfer", "高速无线传输"))
-                        Text(lang.t(
-                            "Faster photo previews and downloads",
-                            "提升照片预览加载与原图下载速度"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -894,146 +716,55 @@ private struct WifiHotspotFallbackView: View {
                 }
             }
             if let st = status, st.state == .apReady, !st.ssid.isEmpty, !st.psk.isEmpty {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("SSID: \(st.ssid)")
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                         Text("PSK: \(st.psk)")
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                     }
-                    Spacer()
-                    Button(copiedPSK ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码")) {
-                        UIPasteboard.general.string = st.psk
-                        copiedPSK = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedPSK = false }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    Button(lang.t("Settings", "设置")) {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
+                    HStack(spacing: 10) {
+                        Button {
+                            UIPasteboard.general.string = st.psk
+                            copiedPSK = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedPSK = false }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Spacer(minLength: 0)
+                                Text(copiedPSK ? lang.t("Copied", "已复制") : lang.t("Copy Key", "复制密码"))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.caption.weight(.medium))
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
+
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Spacer(minLength: 0)
+                                Text(lang.t("Settings", "设置"))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
             }
         }
     }
 }
 
-/// Compact inline Camera 5G Hotspot switch bar pinned at the top of GalleryTabView.
-private struct GalleryHotspotSwitchBar: View {
-    @ObservedObject var bleManager: BLEGeotagManager
-    @ObservedObject var galleryStore: GalleryStore
-    let lang: AppLanguage
-    let onTapManualConnect: () -> Void
-
-    private var status: GeotagProtocol.CameraWifiStatus? { bleManager.cameraWifiStatus }
-    private var isAPOn: Bool { isCameraHotspotOn(bleManager) }
-    private var isActive2G: Bool { status?.state == .apReady && status?.bandGHz == 2 }
-
-    var body: some View {
-        VStack(spacing: 6) {
-            if bleManager.phase.isConnected {
-                HStack(spacing: 10) {
-                    Image(systemName: isAPOn ? "personalhotspot" : "antenna.radiowaves.left.and.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isAPOn ? Color.green : Color.accentColor)
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(isActive2G
-                             ? lang.t("Camera 2.4 GHz Hotspot", "相机 2.4G 热点")
-                             : lang.t("Camera 5 GHz Hotspot", "相机 5G 热点"))
-                            .font(.subheadline.weight(.medium))
-                        if bleManager.wifiJoinPhase.isBusy {
-                            Text(bleManager.wifiJoinPhase.label(in: lang))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else if let st = status, st.state == .apReady, !st.ssid.isEmpty {
-                            let bandLabel = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
-                            Text("\(st.ssid) · \(bandLabel)")
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else {
-                            Text(lang.t("Turn on to auto-join camera Wi-Fi", "开启后自动唤醒并连接相机热点"))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    Spacer()
-
-                    if bleManager.wifiJoinPhase.isBusy {
-                        ProgressView().scaleEffect(0.8)
-                        if bleManager.wifiJoinPhase != .stopping {
-                            Button(lang.t("Cancel", "取消")) {
-                                bleManager.cancelWifiJoinFlow()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                    } else {
-                        Toggle("", isOn: Binding(
-                            get: { isAPOn },
-                            set: { on in
-                                if on {
-                                    bleManager.enableCameraWifiAndConnect(band: 5)
-                                } else {
-                                    bleManager.stopCameraWifiOverBLE()
-                                }
-                            }
-                        ))
-                        .labelsHidden()
-                        .tint(.green)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-
-                if case .failed(let msg) = bleManager.wifiJoinPhase {
-                    WifiHotspotFallbackView(
-                        message: msg,
-                        status: status,
-                        lang: lang,
-                        onRetry: { bleManager.enableCameraWifiAndConnect(band: 5) }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.10))
-                }
-            } else if !galleryStore.connectionState.isConnected && galleryStore.discoveredCameras.isEmpty {
-                Button(action: onTapManualConnect) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "wifi.slash")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.secondary)
-                        Text(lang.t(
-                            "Camera offline · Viewing local library · Tap to connect",
-                            "相机未连接 · 正在浏览本地相册 · 点击连接"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color(UIColor.secondarySystemGroupedBackground))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-}
-
-/// BLE Camera 5G Hotspot toggle & fallback controls shown in ConnectCameraListView.
+/// Streamlined single-button BLE Camera Hotspot control shown in ConnectCameraListView.
 struct CameraWifiControlRows: View {
     @ObservedObject var bleManager: BLEGeotagManager
     @ObservedObject var galleryStore: GalleryStore
@@ -1041,10 +772,6 @@ struct CameraWifiControlRows: View {
 
     private var status: GeotagProtocol.CameraWifiStatus? { bleManager.cameraWifiStatus }
     private var isAPOn: Bool { isCameraHotspotOn(bleManager) }
-    private var isActive2G: Bool { status?.state == .apReady && status?.bandGHz == 2 }
-    private var isConnectedOn2G: Bool {
-        galleryStore.connectionState.isConnected && isActive2G
-    }
 
     var body: some View {
         if bleManager.wifiJoinPhase.isBusy {
@@ -1062,52 +789,43 @@ struct CameraWifiControlRows: View {
                     .controlSize(.small)
                 }
             }
-        } else {
-            Toggle(isOn: Binding(
-                get: { isAPOn },
-                set: { on in
-                    if on {
-                        bleManager.enableCameraWifiAndConnect(band: 5)
-                    } else {
-                        bleManager.stopCameraWifiOverBLE()
-                    }
-                }
-            )) {
+        } else if isAPOn {
+            if let st = status, st.state == .apReady, !st.ssid.isEmpty {
+                let bandLabel = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isActive2G
-                         ? lang.t("Camera 2.4 GHz Hotspot", "相机 2.4G 热点已开启")
-                         : lang.t("Camera 5 GHz Hotspot", "开启相机 5G 热点并连接"))
-                        .font(.body.weight(.semibold))
-                    if let st = status, st.state == .apReady, !st.ssid.isEmpty {
-                        let bandLabel = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
-                        Text("\(st.ssid) · \(bandLabel) · \(st.ipAddress.isEmpty ? GalleryProtocol.defaultAPHost : st.ipAddress)")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(lang.t(
-                            "Wake camera's 5 GHz Wi-Fi over Bluetooth and auto-join",
-                            "通过蓝牙开启相机自带 5G 热点并自动连入相册"
-                        ))
-                        .font(.caption)
+                    Text(lang.t("Camera Hotspot Active", "相机热点已开启"))
+                        .font(.subheadline.weight(.medium))
+                    Text("\(st.ssid) · \(bandLabel) · \(st.ipAddress.isEmpty ? GalleryProtocol.defaultAPHost : st.ipAddress)")
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    }
                 }
             }
-            .tint(.green)
-            .disabled(!bleManager.phase.isConnected)
-
-            Button {
-                bleManager.enableCameraWifiAndConnect(band: 2)
+            Button(role: .destructive) {
+                bleManager.stopCameraWifiOverBLE()
             } label: {
                 Label(
-                    isConnectedOn2G
-                        ? lang.t("Camera 2.4 GHz Hotspot Connected", "已连接相机 2.4G 热点")
-                        : lang.t("Use 2.4 GHz Hotspot Instead", "改用相机 2.4 GHz 热点"),
-                    systemImage: isConnectedOn2G ? "checkmark.circle.fill" : "wifi"
+                    lang.t("Turn Off Camera Hotspot", "关闭相机热点"),
+                    systemImage: "wifi.slash"
                 )
             }
-            .tint(isConnectedOn2G ? .green : .accentColor)
-            .disabled(!bleManager.phase.isConnected || isConnectedOn2G)
+        } else {
+            Button {
+                bleManager.enableCameraWifiAndConnect()
+            } label: {
+                HStack {
+                    Spacer(minLength: 0)
+                    Label(
+                        lang.t("Enable Camera Hotspot", "开启相机热点"),
+                        systemImage: "personalhotspot"
+                    )
+                    .font(.body.weight(.semibold))
+                    Spacer(minLength: 0)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!bleManager.phase.isConnected)
+            .padding(.vertical, 4)
         }
 
         if case .failed(let msg) = bleManager.wifiJoinPhase {

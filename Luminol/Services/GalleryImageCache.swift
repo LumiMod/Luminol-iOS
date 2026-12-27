@@ -4,8 +4,107 @@ import ImageIO
 import CoreLocation
 import UniformTypeIdentifiers
 
+/// Thread-safe, strictly byte-bounded in-memory LRU cache (never writes to disk).
+final class InMemoryDataLRU: @unchecked Sendable {
+    let maxBytes: Int
+
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+    private var lruOrder: [String] = [] // oldest at index 0, most-recently-used at end
+    private var _totalBytes: Int = 0
+
+    init(maxBytes: Int) {
+        self.maxBytes = max(0, maxBytes)
+    }
+
+    var totalBytes: Int {
+        lock.lock()
+        let v = _totalBytes
+        lock.unlock()
+        return v
+    }
+
+    var count: Int {
+        lock.lock()
+        let v = storage.count
+        lock.unlock()
+        return v
+    }
+
+    func contains(_ key: String) -> Bool {
+        lock.lock()
+        let ok = storage[key] != nil
+        lock.unlock()
+        return ok
+    }
+
+    func touch(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard storage[key] != nil, let idx = lruOrder.firstIndex(of: key) else { return }
+        if idx != lruOrder.count - 1 {
+            lruOrder.remove(at: idx)
+            lruOrder.append(key)
+        }
+    }
+
+    func data(for key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let value = storage[key] else { return nil }
+        if let idx = lruOrder.firstIndex(of: key), idx != lruOrder.count - 1 {
+            lruOrder.remove(at: idx)
+            lruOrder.append(key)
+        }
+        return value
+    }
+
+    @discardableResult
+    func insert(_ data: Data, for key: String) -> Bool {
+        guard !data.isEmpty, data.count <= maxBytes else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = storage.removeValue(forKey: key) {
+            _totalBytes = max(0, _totalBytes - existing.count)
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+        }
+        storage[key] = data
+        lruOrder.append(key)
+        _totalBytes += data.count
+        while _totalBytes > maxBytes, !lruOrder.isEmpty {
+            let oldestKey = lruOrder.removeFirst()
+            if let evicted = storage.removeValue(forKey: oldestKey) {
+                _totalBytes = max(0, _totalBytes - evicted.count)
+            }
+        }
+        return true
+    }
+
+    func remove(for key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let evicted = storage.removeValue(forKey: key) {
+            _totalBytes = max(0, _totalBytes - evicted.count)
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+        }
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
+        _totalBytes = 0
+    }
+}
+
 /// 3-Tier Memory-Bounded Caching System for Luminol Gallery:
 ///   - L1 RAM (`NSCache`): Tight memory caps (24 MB thumbs + 40 MB previews) + auto purge on memory warning
+///   - L1.5 RAM (`InMemoryDataLRU`): Strict 100 MiB memory-only LRU of full received JPG bytes (never written to disk)
 ///   - L2 Persistent Disk (`Caches/LuminolGallery/`): Ephemeral previews (HEIC/JPG, 512 MB LRU) & JSON EXIF
 ///   - Built-in `ImageIO` HEIC 1620×1080 encoder & EXIF/GPS extractor.
 final class GalleryImageCache: @unchecked Sendable {
@@ -15,10 +114,13 @@ final class GalleryImageCache: @unchecked Sendable {
     static let hdMaxPixelSize: Int = 1620
     static let hdHEICQuality: CGFloat = 0.78
     static let hdJPEGQuality: CGFloat = 0.80
+    /// Strict RAM-only cap for keeping received original JPG bytes after HEIC preview encoding.
+    static let maxInMemoryJPEGBytes: Int = 100 * 1024 * 1024
 
     private let thumbMem = NSCache<NSString, UIImage>()
     private let previewMem = NSCache<NSString, UIImage>()
     private let metaMem = NSCache<NSString, BoxedExif>()
+    private let fullJpegLRU = InMemoryDataLRU(maxBytes: GalleryImageCache.maxInMemoryJPEGBytes)
 
     private let ioQueue = DispatchQueue(label: "com.lumimod.luminol.gallery.cache", qos: .utility)
     private let rootURL: URL
@@ -63,6 +165,34 @@ final class GalleryImageCache: @unchecked Sendable {
     func purgeMemoryCaches() {
         thumbMem.removeAllObjects()
         previewMem.removeAllObjects()
+        fullJpegLRU.removeAll()
+    }
+
+    // MARK: - RAM-Only Full JPEG LRU (100 MiB, Never Written to Disk)
+
+    var inMemoryJPEGBytes: Int {
+        fullJpegLRU.totalBytes
+    }
+
+    @discardableResult
+    func storeInMemoryJPEG(_ data: Data, for key: String) -> Bool {
+        fullJpegLRU.insert(data, for: key)
+    }
+
+    func inMemoryJPEG(for key: String) -> Data? {
+        fullJpegLRU.data(for: key)
+    }
+
+    func hasInMemoryJPEG(for key: String) -> Bool {
+        fullJpegLRU.contains(key)
+    }
+
+    func touchInMemoryJPEG(for key: String) {
+        fullJpegLRU.touch(key)
+    }
+
+    func removeInMemoryJPEG(for key: String) {
+        fullJpegLRU.remove(for: key)
     }
 
     // MARK: - Thumbnail Cache
@@ -229,6 +359,7 @@ final class GalleryImageCache: @unchecked Sendable {
         thumbMem.removeAllObjects()
         previewMem.removeAllObjects()
         metaMem.removeAllObjects()
+        fullJpegLRU.removeAll()
         let dirs = [previewsDir, thumbsDir, metaDir]
         ioQueue.async {
             for dir in dirs {
@@ -243,11 +374,28 @@ final class GalleryImageCache: @unchecked Sendable {
 
     func removePreview(for key: String) {
         previewMem.removeObject(forKey: key as NSString)
+        fullJpegLRU.remove(for: key)
         let heicURL = previewHEICURL(for: key)
         let jpgURL = previewJPGURL(for: key)
         ioQueue.async {
             try? FileManager.default.removeItem(at: heicURL)
             try? FileManager.default.removeItem(at: jpgURL)
+        }
+    }
+
+    func removeThumbnail(for key: String) {
+        thumbMem.removeObject(forKey: key as NSString)
+        let legacyURL = thumbsDir.appendingPathComponent("\(Self.safeName(key)).jpg")
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
+    }
+
+    func removeMetadata(for key: String) {
+        metaMem.removeObject(forKey: key as NSString)
+        let url = metaDir.appendingPathComponent("\(Self.safeName(key)).json")
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 

@@ -115,25 +115,26 @@ struct PhotoInspectorSheet: View {
     }
 
     private func metricTile(title: String, value: String, sub: String?) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 4) {
             Text(title)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
                 .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            if let sub {
-                Text(sub)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            Text(sub ?? " ")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .opacity(sub == nil ? 0 : 1)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 64)
         .padding(.vertical, 8)
         .padding(.horizontal, 4)
-        .background(Color.white.opacity(0.06))
+        .background(Color(UIColor.tertiarySystemFill))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
@@ -163,9 +164,9 @@ struct PhotoInspectorSheet: View {
                                     Text(useChinaGCJ02
                                          ? lang.t("Map Calibrated", "地图已校准")
                                          : lang.t("Raw Position", "原始位置"))
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 6)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 32)
                                         .background(.ultraThinMaterial)
                                         .clipShape(Capsule())
                                 }
@@ -175,7 +176,7 @@ struct PhotoInspectorSheet: View {
                             } label: {
                                 Image(systemName: satelliteMap ? "map" : "globe.asia.australia.fill")
                                     .font(.caption.weight(.semibold))
-                                    .padding(8)
+                                    .frame(width: 32, height: 32)
                                     .background(.ultraThinMaterial)
                                     .clipShape(Circle())
                             }
@@ -191,24 +192,30 @@ struct PhotoInspectorSheet: View {
                     if let dec = metadata?.decimalCoordinatesText {
                         LabeledContent(lang.t("Coordinates", "经纬度")) {
                             Text(dec)
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
                     }
 
                     if let dms = metadata?.dmsCoordinatesText {
                         LabeledContent(lang.t("Deg / Min / Sec", "度分秒")) {
                             Text(dms)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                     }
 
                     if let alt = metadata?.altitudeMeters {
                         LabeledContent(lang.t("Altitude", "海拔")) {
                             Text(String(format: "%.1f m", alt))
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
                     }
 
@@ -218,27 +225,36 @@ struct PhotoInspectorSheet: View {
                             copiedCoords = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedCoords = false }
                         } label: {
-                            Label(
-                                copiedCoords ? lang.t("Copied", "已复制") : lang.t("Copy Coords", "复制坐标"),
-                                systemImage: copiedCoords ? "checkmark" : "doc.on.doc"
-                            )
-                            .font(.caption.weight(.medium))
-                            .frame(maxWidth: .infinity)
+                            HStack(spacing: 5) {
+                                Spacer(minLength: 0)
+                                Image(systemName: copiedCoords ? "checkmark" : "doc.on.doc")
+                                Text(copiedCoords ? lang.t("Copied", "已复制") : lang.t("Copy Coords", "复制坐标"))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.subheadline.weight(.medium))
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
+                        .frame(maxWidth: .infinity)
 
                         Button {
                             openInAppleMaps(coord: displayCoord, name: placeName ?? item.primaryFileName)
                         } label: {
-                            Label(lang.t("Apple Maps", "在地图中打开"), systemImage: "arrow.up.right.square")
-                                .font(.caption.weight(.medium))
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 5) {
+                                Spacer(minLength: 0)
+                                Image(systemName: "arrow.up.right.square")
+                                Text(lang.t("Apple Maps", "在地图中打开"))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.subheadline.weight(.medium))
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .controlSize(.regular)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(.top, 2)
+                    .padding(.top, 4)
                 }
                 .padding(.vertical, 4)
             } else {
@@ -268,11 +284,13 @@ struct PhotoInspectorSheet: View {
         Section(lang.t("Camera & Lens", "机身与镜头")) {
             LabeledContent(lang.t("Camera", "机身")) {
                 Text(metadata?.cameraModel ?? "LUMIX DC-S5")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             if let lens = metadata?.lensModel {
                 LabeledContent(lang.t("Lens", "镜头")) {
                     Text(lens)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.trailing)
                 }
@@ -282,14 +300,18 @@ struct PhotoInspectorSheet: View {
                     Text(dims)
                         .font(.system(.subheadline, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
             }
             LabeledContent(lang.t("Captured", "拍摄时间")) {
                 let dt = metadata?.dateTaken ?? Self.dateFmt.string(from: item.captureDate)
                 let tz = metadata?.offsetTime.map { " \($0)" } ?? ""
                 Text(dt + tz)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(.subheadline, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
         }
     }
@@ -299,22 +321,46 @@ struct PhotoInspectorSheet: View {
     private var shootingDetailsSection: some View {
         Section(lang.t("Shooting Parameters", "拍摄设置")) {
             if let prog = metadata?.programLabel(in: lang) {
-                LabeledContent(lang.t("Exposure Mode", "曝光模式"), value: prog)
+                LabeledContent(lang.t("Exposure Mode", "曝光模式")) {
+                    Text(prog)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let ev = metadata?.evBiasText {
-                LabeledContent(lang.t("Exposure Bias", "曝光补偿"), value: ev)
+                LabeledContent(lang.t("Exposure Bias", "曝光补偿")) {
+                    Text(ev)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
             if let met = metadata?.meteringLabel(in: lang) {
-                LabeledContent(lang.t("Metering", "测光模式"), value: met)
+                LabeledContent(lang.t("Metering", "测光模式")) {
+                    Text(met)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let wb = metadata?.whiteBalanceLabel(in: lang) {
-                LabeledContent(lang.t("White Balance", "白平衡"), value: wb)
+                LabeledContent(lang.t("White Balance", "白平衡")) {
+                    Text(wb)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let fl = metadata?.flashLabel(in: lang) {
-                LabeledContent(lang.t("Flash", "闪光灯"), value: fl)
+                LabeledContent(lang.t("Flash", "闪光灯")) {
+                    Text(fl)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let cs = metadata?.colorSpace {
-                LabeledContent(lang.t("Color Space", "色彩空间"), value: cs == 1 ? "sRGB" : lang.t("Adobe RGB", "Adobe RGB / 未校准"))
+                LabeledContent(lang.t("Color Space", "色彩空间")) {
+                    Text(cs == 1 ? "sRGB" : lang.t("Adobe RGB", "Adobe RGB / 未校准"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -323,45 +369,56 @@ struct PhotoInspectorSheet: View {
 
     private var fileDetailsSection: some View {
         Section(lang.t("File Info", "文件信息")) {
-            LabeledContent(lang.t("Card Slot", "存储卡槽"), value: "\(item.slotLabel) · \(item.dirName)")
+            LabeledContent(lang.t("Card Slot", "存储卡槽")) {
+                Text("\(item.slotLabel) · \(item.dirName)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
             if item.jpgSize > 0 {
-                LabeledContent(item.mediaType.isVideo ? lang.t("Video", "视频") : "JPEG",
-                               value: "\(item.primaryFileName) (\(formatByteCount(item.jpgSize)))")
+                LabeledContent(item.mediaType.isVideo ? lang.t("Video", "视频") : "JPEG") {
+                    Text("\(item.primaryFileName) (\(formatByteCount(item.jpgSize)))")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             if item.rawSize > 0 {
-                LabeledContent("RAW", value: "\(item.rawFileName) (\(formatByteCount(item.rawSize)))")
+                LabeledContent("RAW") {
+                    Text("\(item.rawFileName) (\(formatByteCount(item.rawSize)))")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let asset {
                 if asset.downloadedToPhotos {
                     LabeledContent(lang.t("Apple Photos", "系统相册")) {
                         Label(lang.t("Saved", "已保存"), systemImage: "checkmark.circle.fill")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.green)
                     }
                 }
                 if asset.vaultCopyState == .ready {
                     LabeledContent(lang.t("In-App Copy", "App 本地副本")) {
                         Label(lang.t("Available Offline", "离线可用"), systemImage: "arrow.down.circle.fill")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.cyan)
                     }
                 } else if asset.vaultCopyState == .queued {
                     LabeledContent(lang.t("In-App Copy", "App 本地副本")) {
                         Text(lang.t("Queued for Camera", "待连接相机拷贝"))
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.orange)
                     }
                 }
                 if asset.cameraStatus == .deletedOnCamera {
                     LabeledContent(lang.t("Camera Status", "相机状态")) {
                         Text(lang.t("Deleted on Camera", "相机内已删除"))
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.orange)
                     }
                 } else if asset.isProtected {
                     LabeledContent(lang.t("Camera Status", "相机状态")) {
                         Label(lang.t("Protected", "已加锁保护"), systemImage: "lock.fill")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.yellow)
                     }
                 }

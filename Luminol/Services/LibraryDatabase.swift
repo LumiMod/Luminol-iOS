@@ -956,6 +956,29 @@ final class LibraryDatabase: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    func deleteUnreferencedAsset(assetHash: String) -> Bool {
+        queue.sync {
+            let sql = """
+                DELETE FROM assets
+                WHERE asset_hash = ?
+                  AND downloaded_to_photos = 0
+                  AND vault_copy_state != ?
+                  AND is_favorited = 0
+                  AND NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.asset_hash = assets.asset_hash);
+            """
+            var deleted = false
+            withStmt(sql) { stmt in
+                bindText(stmt, 1, assetHash)
+                sqlite3_bind_int(stmt, 2, Int32(LocalCopyState.ready.rawValue))
+                if sqlite3_step(stmt) == SQLITE_DONE {
+                    deleted = sqlite3_changes(db) > 0
+                }
+            }
+            return deleted
+        }
+    }
+
     func markDeletedOnCamera(
         assetHash: String,
         remainingMediaType: UInt8,

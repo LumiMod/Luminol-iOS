@@ -89,6 +89,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private static let kAutoReconnect    = "luminol.geo.autoReconnect"
     private static let kDebugMode        = "luminol.geo.debugMode"
     private static let kAppLanguage      = "luminol.geo.language"
+    private static let kPrefer5GHzHotspot = "luminol.wifi.prefer5GHzHotspot"
 
     // MARK: - Published UI State
 
@@ -160,6 +161,16 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(appLanguage.rawValue, forKey: Self.kAppLanguage)
         }
+    }
+
+    @Published var prefer5GHzHotspot: Bool {
+        didSet {
+            UserDefaults.standard.set(prefer5GHzHotspot, forKey: Self.kPrefer5GHzHotspot)
+        }
+    }
+
+    var preferredHotspotBand: Int {
+        prefer5GHzHotspot ? 5 : 2
     }
 
     // Live Sync & Telemetry State
@@ -250,10 +261,12 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         let reconn = ud.object(forKey: Self.kAutoReconnect) as? Bool ?? true
         let dbg = ud.object(forKey: Self.kDebugMode) as? Bool ?? false
         let lang = ud.string(forKey: Self.kAppLanguage).flatMap(AppLanguage.init(rawValue:)) ?? .system
+        let prefer5G = ud.object(forKey: Self.kPrefer5GHzHotspot) as? Bool ?? true
         self.autoClockSync = clk
         self.autoReconnect = reconn
         self.debugMode = dbg
         self.appLanguage = lang
+        self.prefer5GHzHotspot = prefer5G
         self.bleAutoClockSync = clk
         self.bleAutoReconnect = reconn
 
@@ -673,7 +686,10 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         wifiWorkflowTask = nil
         wifiWorkflowGen &+= 1
         if case .connecting = GalleryStore.shared.connectionState {
-            GalleryStore.shared.disconnect()
+            GalleryStore.shared.disconnect(userInitiated: false)
+        }
+        if let st = cameraWifiStatus, !st.psk.isEmpty {
+            cameraWifiStatus = st.withRedactedPSK
         }
         wifiJoinPhase = .idle
     }
@@ -684,9 +700,9 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     /// 3. Automatically join camera Wi-Fi via `NEHotspotConfigurationManager` (`joinOnce = true`).
     /// 4. Auto-connect `GalleryStore` to the camera's TCP album endpoint.
     @MainActor
-    func enableCameraWifiAndConnect(band: Int = 5) {
+    func enableCameraWifiAndConnect(band: Int? = nil) {
         guard !wifiJoinPhase.isBusy else { return }
-        let targetBand = (band == 2) ? 2 : 5
+        let targetBand = ((band ?? preferredHotspotBand) == 2) ? 2 : 5
         let lang = appLanguage
         guard phase.isConnected else {
             wifiJoinPhase = .failed(lang.t(
@@ -699,7 +715,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         // BUG-1: If switching AP band while already connected, close old TCP socket before camera restarts hostapd.
         if let cur = cameraWifiStatus, cur.state == .apReady, Int(cur.bandGHz) != targetBand,
            GalleryStore.shared.connectionState != .disconnected {
-            GalleryStore.shared.disconnect()
+            GalleryStore.shared.disconnect(userInitiated: false)
         }
 
         wifiWorkflowTask?.cancel()
@@ -833,7 +849,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             // Ensure any stale TCP socket from an earlier AP/band is closed before re-joining.
             let prevSSID = await MainActor.run { () -> String? in
                 if GalleryStore.shared.connectionState != .disconnected {
-                    GalleryStore.shared.disconnect()
+                    GalleryStore.shared.disconnect(userInitiated: false)
                 }
                 return self.lastJoinedHotspotSSID
             }
@@ -847,7 +863,12 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             }
 
             let joinResult = await applyHotspotConfiguration(ssid: st.ssid, passphrase: st.psk)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                if case .success = joinResult {
+                    NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: st.ssid)
+                }
+                return
+            }
             switch joinResult {
             case .success:
                 await MainActor.run {
@@ -1684,9 +1705,7 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
             self.cameraSupportsWifiControl = false
             self.wifiProbeState = .disconnected
             self.cameraWifiStatus = nil
-            if self.wifiJoinPhase.isBusy {
-                self.wifiJoinPhase = .idle
-            }
+            self.wifiJoinPhase = .idle
             self.isNotifySubscribed = false
             self.disconnectedAt = Date()
             self.lastDisconnectReason = errDesc
@@ -1816,6 +1835,8 @@ extension BLEGeotagManager: CBPeripheralDelegate {
                 peripheral.readValue(for: characteristic)
                 return
             }
+            appendLog("RX WIFI_CTRL still truncated (\(rawByteCount)B, viaTunnel=\(viaTunnel)) -> dropping corrupted credentials")
+            return
         } else {
             wifiTruncReadKey = 0xFFFF
         }
@@ -1823,7 +1844,8 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         DispatchQueue.main.async {
             self.cameraSupportsWifiControl = true
             self.wifiProbeState = .confirmed(transport: xport)
-            self.cameraWifiStatus = wifiSt
+            let shouldRedact = GalleryStore.shared.connectionState.isConnected || self.wifiJoinPhase == .idle
+            self.cameraWifiStatus = (shouldRedact && !wifiSt.psk.isEmpty) ? wifiSt.withRedactedPSK : wifiSt
         }
         let stName: String
         switch wifiSt.state {

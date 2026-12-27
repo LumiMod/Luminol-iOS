@@ -3,6 +3,12 @@ import SwiftUI
 import UIKit
 import Photos
 
+struct PhotoDateGroup: Identifiable, Equatable {
+    let dateTitle: String
+    let items: [LibraryAsset]
+    var id: String { dateTitle }
+}
+
 /// Main-actor offline-first library & transfer coordinator backing the Luminol iOS Gallery tab:
 ///   - Durable SQLite3 catalog (`LibraryDatabase`) + non-evicted vault (`LocalMediaVault`)
 ///   - Online + Offline viewing (`All Photos` / `Downloaded` / `Collections`)
@@ -17,6 +23,8 @@ final class GalleryStore: ObservableObject {
     static let shared = GalleryStore()
 
     private static let kLastHost = "luminol.gallery.lastHost"
+    private static let kLastLANHost = "luminol.gallery.lastLANHost"
+    private static let kLastLANName = "luminol.gallery.lastLANName"
     private static let kPreferHighSpeed = "luminol.gallery.preferHighSpeed"
     private static let kKeepStreamedThumbs = "luminol.gallery.keepStreamedThumbs"
     private static let kSaveHDThumbnails = "luminol.gallery.saveHDThumbnails"
@@ -24,10 +32,22 @@ final class GalleryStore: ObservableObject {
     private static let kAutoCopyPreferRAW = "luminol.gallery.autoCopyPreferRAW"
     private static let kLiveAutoSync = "luminol.gallery.liveAutoSync"
     private static let maxInMemoryThumbBytes = 24 * 1024 * 1024
+    private static let maxPendingThumbQueue = 96
+    private static let dayHeaderFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
 
     // MARK: - Published Connection & Settings
 
-    @Published private(set) var connectionState: GalleryConnectionState = .disconnected
+    @Published private(set) var connectionState: GalleryConnectionState = .disconnected {
+        didSet {
+            if oldValue.isConnected != connectionState.isConnected {
+                rebuildDisplaySnapshots()
+            }
+        }
+    }
     @Published private(set) var discoveredCameras: [DiscoveredGalleryCamera] = []
     @Published private(set) var cameraSupportsDelete: Bool = false
     @Published private(set) var cameraSupportsLiveSync: Bool = false
@@ -58,10 +78,26 @@ final class GalleryStore: ObservableObject {
     // MARK: - Published Library & View State
 
     @Published var viewMode: GalleryViewMode = .allPhotos
-    @Published var slotFilter: GallerySlotFilter = .all
-    @Published var downloadedFilter: DownloadedFilterMode = .all
+    @Published var slotFilter: GallerySlotFilter = .all {
+        didSet {
+            if oldValue != slotFilter {
+                rebuildDisplaySnapshots()
+            }
+        }
+    }
+    @Published var downloadedFilter: DownloadedFilterMode = .all {
+        didSet {
+            if oldValue != downloadedFilter {
+                rebuildDisplaySnapshots()
+            }
+        }
+    }
 
     @Published private(set) var allAssets: [LibraryAsset] = []
+    @Published private(set) var allPhotosDisplayAssets: [LibraryAsset] = []
+    @Published private(set) var allPhotosDateGroups: [PhotoDateGroup] = []
+    @Published private(set) var downloadedAssets: [LibraryAsset] = []
+    @Published private(set) var downloadedDateGroups: [PhotoDateGroup] = []
     @Published private(set) var liveRefsByHash: [String: [LiveCameraRef]] = [:]
     @Published private(set) var collections: [PhotoCollection] = []
     @Published private(set) var isLoadingList = false
@@ -125,6 +161,9 @@ final class GalleryStore: ObservableObject {
     private var isDownloading: Bool { downloadJobTask != nil }
     private var isPreparingShareFile = false
     private var isDiscovering = false
+    private var lastLANHost: String?
+    private var lastLANName: String?
+    private var userManuallyDisconnected = false
     private var autoDiscoveryTask: Task<Void, Never>?
     private var liveSyncTask: Task<Void, Never>?
     private var lastSeenChangeSeq: UInt32? = nil
@@ -134,6 +173,12 @@ final class GalleryStore: ObservableObject {
     private init() {
         let ud = UserDefaults.standard
         self.manualHost = ud.string(forKey: Self.kLastHost) ?? GalleryProtocol.defaultAPHost
+        if let savedLAN = ud.string(forKey: Self.kLastLANHost)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedLAN.isEmpty,
+           !Self.isCameraAPHost(savedLAN) {
+            self.lastLANHost = savedLAN
+        }
+        self.lastLANName = ud.string(forKey: Self.kLastLANName)
         self.preferHighSpeed = ud.object(forKey: Self.kPreferHighSpeed) != nil ? ud.bool(forKey: Self.kPreferHighSpeed) : true
         self.keepStreamedThumbnails = ud.object(forKey: Self.kKeepStreamedThumbs) != nil ? ud.bool(forKey: Self.kKeepStreamedThumbs) : true
         self.saveHDThumbnails = ud.object(forKey: Self.kSaveHDThumbnails) != nil ? ud.bool(forKey: Self.kSaveHDThumbnails) : true
@@ -167,6 +212,78 @@ final class GalleryStore: ObservableObject {
         self.allAssets = loadedAssets
         self.assetByHash = Dictionary(loadedAssets.map { ($0.assetHash, $0) }, uniquingKeysWith: { a, _ in a })
         self.collections = db.loadCollections()
+        rebuildDisplaySnapshots()
+    }
+
+    private func rebuildDisplaySnapshots() {
+        let newAllDisplay: [LibraryAsset]
+        if connectionState.isConnected {
+            var list: [LibraryAsset] = []
+            list.reserveCapacity(liveRefsByHash.count)
+            for (hash, refs) in liveRefsByHash {
+                let matchesSlot: Bool
+                switch slotFilter {
+                case .all: matchesSlot = !refs.isEmpty
+                case .sd1: matchesSlot = refs.contains(where: { $0.slotIndex == 0 })
+                case .sd2: matchesSlot = refs.contains(where: { $0.slotIndex == 1 })
+                }
+                guard matchesSlot, let asset = assetByHash[hash] else { continue }
+                list.append(asset)
+            }
+            list.sort(by: LibraryAsset.compareCaptureDesc)
+            newAllDisplay = list
+        } else {
+            newAllDisplay = allAssets.filter { asset in
+                if asset.isLocallyAvailable || asset.isFavorited || asset.collectionCount > 0 {
+                    return true
+                }
+                return asset.hasPersistentThumb && asset.cameraStatus != .deletedOnCamera
+            }
+        }
+
+        let newDownloadedBase = allAssets.filter { $0.isLocallyAvailable }
+        let newDownloaded: [LibraryAsset]
+        switch downloadedFilter {
+        case .all:
+            newDownloaded = newDownloadedBase
+        case .inPhotos:
+            newDownloaded = newDownloadedBase.filter { $0.downloadedToPhotos }
+        case .inApp:
+            newDownloaded = newDownloadedBase.filter { $0.vaultCopyState == .ready && $0.vaultRelPath != nil }
+        case .rawAndVideo:
+            newDownloaded = newDownloadedBase.filter { $0.mediaType.hasRAW || $0.mediaType.isVideo }
+        }
+
+        let newAllGroups = Self.makeDateGroups(for: newAllDisplay)
+        let newDownloadedGroups = Self.makeDateGroups(for: newDownloaded)
+
+        if allPhotosDisplayAssets != newAllDisplay {
+            allPhotosDisplayAssets = newAllDisplay
+        }
+        if allPhotosDateGroups != newAllGroups {
+            allPhotosDateGroups = newAllGroups
+        }
+        if downloadedAssets != newDownloaded {
+            downloadedAssets = newDownloaded
+        }
+        if downloadedDateGroups != newDownloadedGroups {
+            downloadedDateGroups = newDownloadedGroups
+        }
+    }
+
+    private static func makeDateGroups(for assets: [LibraryAsset]) -> [PhotoDateGroup] {
+        guard !assets.isEmpty else { return [] }
+        var order: [String] = []
+        var dict: [String: [LibraryAsset]] = [:]
+        for a in assets {
+            let key = dayHeaderFmt.string(from: a.captureDate)
+            if dict[key] == nil {
+                order.append(key)
+                dict[key] = []
+            }
+            dict[key]?.append(a)
+        }
+        return order.map { PhotoDateGroup(dateTitle: $0, items: dict[$0] ?? []) }
     }
 
     private func handleUnexpectedDisconnect() {
@@ -194,6 +311,7 @@ final class GalleryStore: ObservableObject {
         cameraSupportsDelete = false
         liveRefsByHash.removeAll()
         connectionState = .disconnected
+        reloadLibraryFromDB()
     }
 
     private func handleMemoryWarning() {
@@ -225,24 +343,33 @@ final class GalleryStore: ObservableObject {
     }
 
     private func putThumbnail(_ img: UIImage, for hash: String) {
-        let newCost = Self.approxImageByteCost(img)
-        if let oldCost = thumbByteCosts[hash] {
-            thumbTotalBytes = max(0, thumbTotalBytes - oldCost)
+        putThumbnails([(hash, img)])
+    }
+
+    private func putThumbnails(_ pairs: [(String, UIImage)]) {
+        guard !pairs.isEmpty else { return }
+        var next = thumbnails
+        for (hash, img) in pairs {
+            let newCost = Self.approxImageByteCost(img)
+            if let oldCost = thumbByteCosts[hash] {
+                thumbTotalBytes = max(0, thumbTotalBytes - oldCost)
+            }
+            next[hash] = img
+            thumbByteCosts[hash] = newCost
+            thumbTotalBytes += newCost
+            if let existing = thumbLRUOrder.firstIndex(of: hash) {
+                thumbLRUOrder.remove(at: existing)
+            }
+            thumbLRUOrder.append(hash)
         }
-        thumbnails[hash] = img
-        thumbByteCosts[hash] = newCost
-        thumbTotalBytes += newCost
-        if let existing = thumbLRUOrder.firstIndex(of: hash) {
-            thumbLRUOrder.remove(at: existing)
-        }
-        thumbLRUOrder.append(hash)
         while thumbTotalBytes > Self.maxInMemoryThumbBytes, thumbLRUOrder.count > 1 {
             let oldest = thumbLRUOrder.removeFirst()
-            thumbnails.removeValue(forKey: oldest)
+            next.removeValue(forKey: oldest)
             if let cost = thumbByteCosts.removeValue(forKey: oldest) {
                 thumbTotalBytes = max(0, thumbTotalBytes - cost)
             }
         }
+        thumbnails = next
     }
 
     private func removeThumbnailFromMemory(for hash: String) {
@@ -287,48 +414,6 @@ final class GalleryStore: ObservableObject {
             }
         }
         return false
-    }
-
-    /// Assets shown in `All Photos` mode (online live catalog or offline cached/local timeline).
-    var allPhotosDisplayAssets: [LibraryAsset] {
-        if connectionState.isConnected {
-            var list: [LibraryAsset] = []
-            list.reserveCapacity(liveRefsByHash.count)
-            for (hash, refs) in liveRefsByHash {
-                let matchesSlot: Bool
-                switch slotFilter {
-                case .all: matchesSlot = !refs.isEmpty
-                case .sd1: matchesSlot = refs.contains(where: { $0.slotIndex == 0 })
-                case .sd2: matchesSlot = refs.contains(where: { $0.slotIndex == 1 })
-                }
-                guard matchesSlot, let asset = assetByHash[hash] else { continue }
-                list.append(asset)
-            }
-            list.sort(by: LibraryAsset.compareCaptureDesc)
-            return list
-        } else {
-            return allAssets.filter { asset in
-                if asset.isLocallyAvailable || asset.isFavorited || asset.collectionCount > 0 {
-                    return true
-                }
-                return asset.hasPersistentThumb && asset.cameraStatus != .deletedOnCamera
-            }
-        }
-    }
-
-    /// Assets shown in `Downloaded` offline review mode.
-    var downloadedAssets: [LibraryAsset] {
-        let base = allAssets.filter { $0.isLocallyAvailable }
-        switch downloadedFilter {
-        case .all:
-            return base
-        case .inPhotos:
-            return base.filter { $0.downloadedToPhotos }
-        case .inApp:
-            return base.filter { $0.vaultCopyState == .ready && $0.vaultRelPath != nil }
-        case .rawAndVideo:
-            return base.filter { $0.mediaType.hasRAW || $0.mediaType.isVideo }
-        }
     }
 
     /// Locally preserved assets whose camera originals were confirmed deleted.
@@ -376,15 +461,24 @@ final class GalleryStore: ObservableObject {
 
     // MARK: - Discovery & Connection
 
+    static func isCameraAPHost(_ host: String) -> Bool {
+        host == GalleryProtocol.defaultAPHost || host.hasPrefix("192.168.54.")
+    }
+
     func discoverCameras(silent: Bool = false) {
         guard !isDiscovering else { return }
         isDiscovering = true
         let wasConnected = connectionState.isConnected
         if !wasConnected && !silent { connectionState = .discovering }
-        let extra = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        var extraHosts: [String] = []
+        let trimmedManual = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedManual.isEmpty { extraHosts.append(trimmedManual) }
+        if let lanHost = lastLANHost, !lanHost.isEmpty, !extraHosts.contains(lanHost) {
+            extraHosts.append(lanHost)
+        }
 
         Task.detached(priority: .userInitiated) {
-            let found = BUDPReceiver.discoverCameras(extraHosts: extra.isEmpty ? [] : [extra], timeoutSec: 1.2)
+            let found = BUDPReceiver.discoverCameras(extraHosts: extraHosts, timeoutSec: 1.2)
             await MainActor.run {
                 self.isDiscovering = false
                 if !found.isEmpty || !silent {
@@ -392,6 +486,25 @@ final class GalleryStore: ObservableObject {
                 }
                 if !self.connectionState.isConnected && self.connectionState == .discovering {
                     self.connectionState = .disconnected
+                }
+                // Auto-connect directly to the last camera when it is reachable on the local LAN.
+                let isConnecting: Bool
+                if case .connecting = self.connectionState { isConnecting = true } else { isConnecting = false }
+                if !self.connectionState.isConnected,
+                   !isConnecting,
+                   !self.userManuallyDisconnected,
+                   !BLEGeotagManager.shared.wifiJoinPhase.isBusy,
+                   (self.lastLANHost != nil || self.lastLANName != nil) {
+                    if let match = found.first(where: { cam in
+                        guard !Self.isCameraAPHost(cam.host) else { return false }
+                        if let lanHost = self.lastLANHost, !lanHost.isEmpty {
+                            return cam.host == lanHost
+                        }
+                        if let lanName = self.lastLANName, !lanName.isEmpty, cam.name == lanName { return true }
+                        return false
+                    }) {
+                        self.connect(to: match.host, port: match.tcpPort)
+                    }
                 }
             }
         }
@@ -426,6 +539,7 @@ final class GalleryStore: ObservableObject {
     func connectAndWait(to host: String, port: UInt16 = GalleryProtocol.defaultTCPPort) async -> Bool {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        userManuallyDisconnected = false
         manualHost = trimmed
         connectGeneration &+= 1
         let gen = connectGeneration
@@ -435,13 +549,20 @@ final class GalleryStore: ObservableObject {
             let info = try await client.connect(host: trimmed, port: port, preferHighSpeed: preferHighSpeed)
             // Serial ioQueue guarantees any newer connect/disconnect already owns or closed `client`.
             guard connectGeneration == gen else { return false }
+            let resolvedModel = info.model.isEmpty ? "LUMIX DC-S5" : info.model
+            if !Self.isCameraAPHost(trimmed) {
+                lastLANHost = trimmed
+                lastLANName = resolvedModel
+                UserDefaults.standard.set(trimmed, forKey: Self.kLastLANHost)
+                UserDefaults.standard.set(resolvedModel, forKey: Self.kLastLANName)
+            }
             cameraSupportsDelete = info.supportsDelete
             cameraSupportsLiveSync = info.supportsLiveSync
             lastSeenChangeSeq = nil
             emptyLiveRecheckRemaining = 0
             connectionState = .connected(
                 host: trimmed,
-                model: info.model.isEmpty ? "LUMIX DC-S5" : info.model,
+                model: resolvedModel,
                 budp: info.supportsBUDP,
                 highSpeed: info.isHighSpeed
             )
@@ -460,7 +581,10 @@ final class GalleryStore: ObservableObject {
         }
     }
 
-    func disconnect() {
+    func disconnect(userInitiated: Bool = true) {
+        if userInitiated {
+            userManuallyDisconnected = true
+        }
         connectGeneration &+= 1
         catalogGeneration &+= 1
         backgroundCopyGen &+= 1
@@ -495,18 +619,24 @@ final class GalleryStore: ObservableObject {
         }
     }
 
-    func toggleHighSpeedMode() {
-        guard case .connected(let host, let model, let budp, let curFast) = connectionState else { return }
-        let target = !curFast
-        preferHighSpeed = target
+    @MainActor
+    func setHighSpeedMode(_ enabled: Bool) {
+        preferHighSpeed = enabled
+        guard case .connected(let host, let model, let budp, _) = connectionState else { return }
         Task {
             do {
-                let active = try await client.setHighSpeedPerf(target)
+                let active = try await client.setHighSpeedPerf(enabled)
                 connectionState = .connected(host: host, model: model, budp: budp, highSpeed: active)
             } catch {
                 showBanner(error.localizedDescription)
             }
         }
+    }
+
+    @MainActor
+    func toggleHighSpeedMode() {
+        guard case .connected(_, _, _, let curFast) = connectionState else { return }
+        setHighSpeedMode(!curFast)
     }
 
     // MARK: - Live Shoot-and-Sync Loop ("边拍边更新")
@@ -725,8 +855,9 @@ final class GalleryStore: ObservableObject {
                 let finalMeta = warmMeta
                 await MainActor.run {
                     guard self.catalogGeneration == gen else { return }
-                    for (h, img) in finalThumbs where self.thumbnails[h] == nil {
-                        self.putThumbnail(img, for: h)
+                    let missingThumbs = finalThumbs.filter { self.thumbnails[$0.0] == nil }
+                    if !missingThumbs.isEmpty {
+                        self.putThumbnails(missingThumbs)
                     }
                     for (k, v) in finalMeta where self.metadataByKey[k] == nil {
                         self.metadataByKey[k] = v
@@ -804,6 +935,13 @@ final class GalleryStore: ObservableObject {
                     return
                 }
                 self.pendingThumbHashes.append(h)
+                if self.pendingThumbHashes.count > Self.maxPendingThumbQueue {
+                    let dropCount = self.pendingThumbHashes.count - Self.maxPendingThumbQueue
+                    for dropped in self.pendingThumbHashes.prefix(dropCount) {
+                        self.pendingThumbHashSet.remove(dropped)
+                    }
+                    self.pendingThumbHashes.removeFirst(dropCount)
+                }
                 if self.thumbFlushTask == nil {
                     self.thumbFlushTask = Task {
                         do {
@@ -834,8 +972,9 @@ final class GalleryStore: ObservableObject {
             }
             let gen = catalogGeneration
             let batchCount = min(GalleryProtocol.thumbBatchMax, pendingThumbHashes.count)
-            let batchHashes = Array(pendingThumbHashes.prefix(batchCount))
-            pendingThumbHashes.removeFirst(batchCount)
+            // Prioritize newest visible cells during fast scrolling
+            let batchHashes = Array(pendingThumbHashes.suffix(batchCount))
+            pendingThumbHashes.removeLast(batchCount)
             for h in batchHashes { pendingThumbHashSet.remove(h) }
 
             var hashByObjID: [UInt32: String] = [:]
@@ -851,7 +990,11 @@ final class GalleryStore: ObservableObject {
             do {
                 let (decoded, speed) = try await client.fetchThumbBatch(objIDs: batchIDs)
                 guard catalogGeneration == gen else { break }
-                if speed > 0 { lastSpeedMBps = speed }
+                if speed > 0 && abs(speed - lastSpeedMBps) >= 0.2 {
+                    lastSpeedMBps = speed
+                }
+                var batchPairs: [(String, UIImage)] = []
+                batchPairs.reserveCapacity(decoded.count)
                 for (oid, jpegData) in decoded {
                     guard let h = hashByObjID[oid] else { continue }
                     let asset = assetByHash[h]
@@ -860,15 +1003,18 @@ final class GalleryStore: ObservableObject {
                         || (asset?.isFavorited == true)
                         || ((asset?.collectionCount ?? 0) > 0)
                     if let img = cache.storeThumbnail(data: jpegData, for: h, persistToVault: mustKeep) {
-                        putThumbnail(img, for: h)
+                        batchPairs.append((h, img))
                         if mustKeep {
                             db.markPersistentThumb(assetHash: h, hasThumb: true)
-                            if let idx = allAssets.firstIndex(where: { $0.assetHash == h }), !allAssets[idx].hasPersistentThumb {
+                            assetByHash[h]?.hasPersistentThumb = true
+                            if let idx = allAssets.firstIndex(where: { $0.assetHash == h }) {
                                 allAssets[idx].hasPersistentThumb = true
-                                assetByHash[h]?.hasPersistentThumb = true
                             }
                         }
                     }
+                }
+                if !batchPairs.isEmpty {
+                    putThumbnails(batchPairs)
                 }
             } catch {
                 if catalogGeneration == gen && client.isConnected {
@@ -893,6 +1039,8 @@ final class GalleryStore: ObservableObject {
         let hash = asset.assetHash
         activeViewerKey = hash
         activePreviewTask?.cancel()
+        isPrefetchingPreview = false
+        cache.touchInMemoryJPEG(for: hash)
 
         // Preempt background tasks immediately so viewer gets 100% bandwidth (never cancel an active manual download or share!)
         if !isDownloading && !isPreparingShareFile &&
@@ -904,12 +1052,15 @@ final class GalleryStore: ObservableObject {
 
         // Strict sliding-window RAM cap: keep ONLY [prev, current, next]
         var keepKeys: Set<String> = [hash]
-        var nextAsset: LibraryAsset? = nil
+        var neighbors: [LibraryAsset] = []
         if let idx = list.firstIndex(where: { $0.assetHash == hash }) {
-            if idx > 0 { keepKeys.insert(list[idx - 1].assetHash) }
             if idx + 1 < list.count {
                 keepKeys.insert(list[idx + 1].assetHash)
-                nextAsset = list[idx + 1]
+                neighbors.append(list[idx + 1])
+            }
+            if idx > 0 {
+                keepKeys.insert(list[idx - 1].assetHash)
+                neighbors.append(list[idx - 1])
             }
         }
         prunePreviews(keeping: keepKeys)
@@ -919,7 +1070,7 @@ final class GalleryStore: ObservableObject {
             await loadMetadataOrdered(for: asset)
             guard !Task.isCancelled, viewerGeneration == gen else { return }
 
-            // Step 2: Resolve crisp image (RAM -> App Vault -> Apple Photos -> Pinned/Ephemeral Cache -> Live BUDP)
+            // Step 2: Resolve crisp image for the opened photo (RAM -> App Vault -> Apple Photos -> Pinned/Ephemeral Cache -> Live BUDP)
             if previewImages[hash] == nil {
                 if let localImg = await resolveOfflineHighResImage(for: asset) {
                     guard !Task.isCancelled, viewerGeneration == gen else { return }
@@ -933,25 +1084,34 @@ final class GalleryStore: ObservableObject {
                 }
             }
 
-            // Step 3: Light single-neighbor prefetch
-            guard !Task.isCancelled, viewerGeneration == gen, let nb = nextAsset else { return }
+            // Step 3: Deterministic neighbor prefetch — ONLY [next, prev] relative to the opened photo
+            guard !Task.isCancelled, viewerGeneration == gen, !neighbors.isEmpty else { return }
             try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled, viewerGeneration == gen, !isDownloading, !isDeletingFromCamera, !isPreparingShareFile else { return }
 
-            await loadMetadataOrdered(for: nb)
-            guard !Task.isCancelled, viewerGeneration == gen else { return }
+            for nb in neighbors {
+                guard !Task.isCancelled, viewerGeneration == gen, !isDownloading, !isDeletingFromCamera, !isPreparingShareFile else { return }
 
-            let nbHash = nb.assetHash
-            if previewImages[nbHash] == nil {
-                if let localNb = await resolveOfflineHighResImage(for: nb) {
-                    guard !Task.isCancelled, viewerGeneration == gen else { return }
-                    previewImages[nbHash] = localNb
-                } else if client.isConnected, let nbRef = liveRef(for: nbHash) {
-                    isPrefetchingPreview = true
-                    defer { isPrefetchingPreview = false }
-                    await streamPreviewInternal(assetHash: nbHash, objID: nbRef.objID, generation: gen, isPrefetch: true)
+                await loadMetadataOrdered(for: nb)
+                guard !Task.isCancelled, viewerGeneration == gen else { return }
+
+                let nbHash = nb.assetHash
+                if previewImages[nbHash] == nil {
+                    if let localNb = await resolveOfflineHighResImage(for: nb) {
+                        guard !Task.isCancelled, viewerGeneration == gen else { return }
+                        previewImages[nbHash] = localNb
+                    } else if client.isConnected, !isDownloading, !isDeletingFromCamera, !isPreparingShareFile, let nbRef = liveRef(for: nbHash) {
+                        guard self.viewerGeneration == gen else { return }
+                        isPrefetchingPreview = true
+                        await streamPreviewInternal(assetHash: nbHash, objID: nbRef.objID, generation: gen, isPrefetch: true)
+                        if self.viewerGeneration == gen {
+                            self.isPrefetchingPreview = false
+                        }
+                    }
                 }
             }
+            // Keep the actively viewed photo as MRU in the 100 MiB RAM-only JPG LRU.
+            guard self.viewerGeneration == gen else { return }
+            cache.touchInMemoryJPEG(for: hash)
         }
     }
 
@@ -977,11 +1137,17 @@ final class GalleryStore: ObservableObject {
             )
             if let img { return img }
         }
-        // Priority C: Persistent HD 1620×1080 thumb -> Pinned preview -> Ephemeral 512 MB LRU preview cache
+        // Priority C: Persistent HD 1620×1080 thumb -> Pinned preview -> Ephemeral 512 MB LRU preview cache -> RAM-only full JPG LRU
         return await Task.detached(priority: .userInitiated) {
-            LocalMediaVault.shared.loadPersistentHDThumb(for: h, maxPixel: GalleryImageCache.hdMaxPixelSize)
+            if let img = LocalMediaVault.shared.loadPersistentHDThumb(for: h, maxPixel: GalleryImageCache.hdMaxPixelSize)
                 ?? LocalMediaVault.shared.loadPinnedPreview(for: h, maxPixel: GalleryImageCache.hdMaxPixelSize)
-                ?? GalleryImageCache.shared.preview(for: h)
+                ?? GalleryImageCache.shared.preview(for: h) {
+                return img
+            }
+            if let fullJPEG = GalleryImageCache.shared.inMemoryJPEG(for: h) {
+                return GalleryImageCache.decodeImage(from: fullJPEG, maxPixel: GalleryImageCache.hdMaxPixelSize)
+            }
+            return nil
         }.value
     }
 
@@ -1008,7 +1174,7 @@ final class GalleryStore: ObservableObject {
     private func streamPreviewInternal(assetHash: String, objID: UInt32, generation gen: UInt64, isPrefetch: Bool) async {
         do {
             // Whole-image reveal: emitPrefixData = false so partial scanlines are never rendered mid-transfer.
-            let (jpegData, speed) = try await client.streamAsset(
+            let (jpegData, speed, deliveredKind, expectedSize) = try await client.streamAsset(
                 objID: objID,
                 kind: .preview,
                 emitPrefixData: false,
@@ -1028,6 +1194,16 @@ final class GalleryStore: ObservableObject {
             if speed > 0 { lastSpeedMBps = speed }
 
             let asset = assetByHash[assetHash]
+            // Retain complete received full JPG only (never store downscaled .preview or .thumb as full-res JPG).
+            if let asset, !asset.mediaType.isVideo,
+               !jpegData.isEmpty, jpegData.count == expectedSize {
+                let isFullDownloadableJPEG = (deliveredKind == .fullJPG)
+                    && (!asset.mediaType.hasJPEG || (asset.jpgSize > 0 && UInt64(jpegData.count) == asset.jpgSize))
+                if isFullDownloadableJPEG {
+                    cache.storeInMemoryJPEG(jpegData, for: assetHash)
+                }
+            }
+
             let shouldPersistHD = (saveHDThumbnails && keepStreamedThumbnails)
                 || (asset?.isLocallyAvailable == true)
                 || (asset?.isFavorited == true)
@@ -1081,9 +1257,12 @@ final class GalleryStore: ObservableObject {
                 putThumbnail(gridThumb, for: assetHash)
             }
             if didPersistHD {
+                assetByHash[assetHash]?.hasPersistentThumb = true
                 if let idx = allAssets.firstIndex(where: { $0.assetHash == assetHash }), !allAssets[idx].hasPersistentThumb {
                     allAssets[idx].hasPersistentThumb = true
-                    assetByHash[assetHash]?.hasPersistentThumb = true
+                    if !connectionState.isConnected {
+                        rebuildDisplaySnapshots()
+                    }
                 }
                 refreshCacheSize()
             }
@@ -1132,6 +1311,7 @@ final class GalleryStore: ObservableObject {
             if merged.hasGPS, let idx = allAssets.firstIndex(where: { $0.assetHash == h }) {
                 allAssets[idx].hasGPS = true
                 assetByHash[h]?.hasGPS = true
+                rebuildDisplaySnapshots()
             }
         } catch {
             // Enriched from ImageIO once preview finishes
@@ -1226,20 +1406,35 @@ final class GalleryStore: ObservableObject {
         refreshCacheSize()
     }
 
+    private func hasReusableInMemoryJPEG(for asset: LibraryAsset) -> Bool {
+        !asset.mediaType.isVideo && cache.hasInMemoryJPEG(for: asset.assetHash)
+    }
+
+    private func canFulfillAutoCopyFromMemory(_ asset: LibraryAsset) -> Bool {
+        guard !asset.mediaType.isVideo else { return false }
+        let wantRAW = autoCopyPreferRAW && asset.mediaType.hasRAW
+        guard !wantRAW else { return false }
+        return cache.hasInMemoryJPEG(for: asset.assetHash)
+    }
+
     private func maybeEnqueueAutoCopy(for hashes: [String]) {
         guard autoCopyOnFavorite else { return }
         var enqueuedAny = false
+        var canRunOfflineFromLRU = false
         for h in hashes {
             guard let a = assetByHash[h], !a.isLocallyAvailable, a.vaultCopyState != .downloading else { continue }
             db.updateVaultCopyState(assetHash: h, state: .queued)
             if !backgroundCopyQueue.contains(h) {
                 backgroundCopyQueue.append(h)
             }
+            if canFulfillAutoCopyFromMemory(a) {
+                canRunOfflineFromLRU = true
+            }
             enqueuedAny = true
         }
         if enqueuedAny {
             reloadLibraryFromDB()
-            if client.isConnected {
+            if client.isConnected || canRunOfflineFromLRU {
                 pumpBackgroundCopyQueue()
             }
         }
@@ -1261,6 +1456,14 @@ final class GalleryStore: ObservableObject {
     ) {
         let isOwner = (self.backgroundCopyGen == gen)
         let curAsset = db.asset(for: hash)
+        if curAsset == nil {
+            try? FileManager.default.removeItem(at: destURL)
+            if isOwner {
+                activeBackgroundCopyHash = nil
+                backgroundCopyProgress = 0
+            }
+            return
+        }
         let orphanedDownloading = (self.activeBackgroundCopyHash != hash && curAsset?.vaultCopyState == .downloading)
         // P2-1: Never delete destURL, overwrite DB, or mutate queue if a newer generation owns this asset or it already reached `.ready`.
         guard isOwner || orphanedDownloading else { return }
@@ -1289,7 +1492,12 @@ final class GalleryStore: ObservableObject {
     }
 
     private func pumpBackgroundCopyQueue() {
-        guard client.isConnected, backgroundCopyTask == nil else { return }
+        guard backgroundCopyTask == nil else { return }
+        let hasMemQueued = backgroundCopyQueue.contains { h in
+            guard let a = assetByHash[h] else { return false }
+            return canFulfillAutoCopyFromMemory(a)
+        }
+        guard client.isConnected || hasMemQueued else { return }
         backgroundCopyGen &+= 1
         let gen = backgroundCopyGen
         backgroundCopyTask = Task {
@@ -1302,7 +1510,7 @@ final class GalleryStore: ObservableObject {
                 }
             }
 
-            while !Task.isCancelled && client.isConnected && self.backgroundCopyGen == gen {
+            while !Task.isCancelled && self.backgroundCopyGen == gen {
                 // Re-fill from DB if needed, clearing any stale ineligible `.queued` rows (P0-1)
                 if backgroundCopyQueue.isEmpty {
                     var clearedAny = false
@@ -1311,7 +1519,7 @@ final class GalleryStore: ObservableObject {
                         if a.isLocallyAvailable || !(a.isFavorited || a.collectionCount > 0) {
                             db.updateVaultCopyState(assetHash: a.assetHash, state: .none)
                             clearedAny = true
-                        } else if liveRef(for: a.assetHash) != nil {
+                        } else if canFulfillAutoCopyFromMemory(a) || (client.isConnected && liveRef(for: a.assetHash) != nil) {
                             dbQueued.append(a.assetHash)
                         }
                     }
@@ -1320,14 +1528,24 @@ final class GalleryStore: ObservableObject {
                     backgroundCopyQueue.append(contentsOf: dbQueued)
                 }
 
-                // Always yield to interactive viewing, manual downloads, share preparation, or camera deletion
-                if activeViewerKey != nil || streamingKey != nil || isDownloading ||
-                    isDeletingFromCamera || isPreparingShareFile {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    continue
+                let isBlocked = (activeViewerKey != nil || streamingKey != nil || isDownloading ||
+                    isDeletingFromCamera || isPreparingShareFile || !client.isConnected)
+                let chosenIdx: Int?
+                if isBlocked {
+                    chosenIdx = backgroundCopyQueue.firstIndex { h in
+                        guard let cand = assetByHash[h] else { return false }
+                        return canFulfillAutoCopyFromMemory(cand)
+                    }
+                    if chosenIdx == nil {
+                        if !client.isConnected { break }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        continue
+                    }
+                } else {
+                    chosenIdx = backgroundCopyQueue.indices.first
                 }
-
-                let hash = backgroundCopyQueue.removeFirst()
+                guard let pickIdx = chosenIdx else { continue }
+                let hash = backgroundCopyQueue.remove(at: pickIdx)
                 guard let asset = assetByHash[hash] else { continue }
                 // P0-1: Clear ineligible `.queued` rows in SQLite so they never spin on @MainActor
                 if asset.isLocallyAvailable || !(asset.isFavorited || asset.collectionCount > 0) {
@@ -1337,7 +1555,6 @@ final class GalleryStore: ObservableObject {
                     }
                     continue
                 }
-                guard let ref = liveRef(for: hash) else { continue }
 
                 let wantRAW = autoCopyPreferRAW && asset.mediaType.hasRAW
                 let kind: GalleryProtocol.AssetKind
@@ -1357,42 +1574,62 @@ final class GalleryStore: ObservableObject {
                     vKind = .jpg
                 }
 
+                let cachedMemJPEG: Data? = (kind == .fullJPG && !asset.mediaType.isVideo)
+                    ? cache.inMemoryJPEG(for: hash)
+                    : nil
+                let liveCamRef = liveRef(for: hash)
+                guard cachedMemJPEG != nil || (client.isConnected && liveCamRef != nil) else {
+                    continue
+                }
+
                 activeBackgroundCopyHash = hash
                 backgroundCopyProgress = 0.02
                 db.updateVaultCopyState(assetHash: hash, state: .downloading)
 
                 let dest = vault.destinationURLForVault(assetHash: hash, ext: ext)
                 do {
-                    let speed = try await client.streamAssetToFile(
-                        objID: ref.objID,
-                        kind: kind,
-                        destinationURL: dest.url,
-                        onProgress: { [weak self] received, total, mbps in
-                            Task { @MainActor in
-                                guard let self,
-                                      self.backgroundCopyGen == gen,
-                                      self.activeBackgroundCopyHash == hash else { return }
-                                if total > 0 {
-                                    self.backgroundCopyProgress = min(0.99, Double(received) / Double(total))
+                    if let cachedMemJPEG {
+                        try await Task.detached(priority: .utility) {
+                            try cachedMemJPEG.write(to: dest.url, options: .atomic)
+                        }.value
+                        backgroundCopyProgress = 0.85
+                    } else if let ref = liveCamRef {
+                        let speed = try await client.streamAssetToFile(
+                            objID: ref.objID,
+                            kind: kind,
+                            destinationURL: dest.url,
+                            onProgress: { [weak self] received, total, mbps in
+                                Task { @MainActor in
+                                    guard let self,
+                                          self.backgroundCopyGen == gen,
+                                          self.activeBackgroundCopyHash == hash else { return }
+                                    if total > 0 {
+                                        self.backgroundCopyProgress = min(0.99, Double(received) / Double(total))
+                                    }
+                                    if mbps > 0 { self.lastSpeedMBps = mbps }
                                 }
-                                if mbps > 0 { self.lastSpeedMBps = mbps }
                             }
+                        )
+                        guard self.backgroundCopyGen == gen, !Task.isCancelled else {
+                            reconcileStaleBackgroundCopy(hash: hash, destURL: dest.url, gen: gen, allowRequeue: true)
+                            return
                         }
-                    )
+                        if speed > 0 { lastSpeedMBps = speed }
+                    }
                     guard self.backgroundCopyGen == gen, !Task.isCancelled else {
                         reconcileStaleBackgroundCopy(hash: hash, destURL: dest.url, gen: gen, allowRequeue: true)
                         return
                     }
-                    if speed > 0 { lastSpeedMBps = speed }
 
                     // Compute SHA-256 & persist thumb/EXIF off-main (never pollutes Apple Photos!)
                     let useHD = saveHDThumbnails
+                    let objIDForExif = liveCamRef?.objID ?? 0
                     let (digest, gridThumb): (String?, UIImage?) = await Task.detached(priority: .utility) {
                         let sha = PhotoAssetHash.sha256File(url: dest.url)
                         var thumbOut: UIImage? = nil
                         if vKind != .video {
                             if let data = try? Data(contentsOf: dest.url, options: .mappedIfSafe),
-                               let exif = GalleryImageCache.extractExifFromImageData(data, objID: ref.objID) {
+                               let exif = GalleryImageCache.extractExifFromImageData(data, objID: objIDForExif) {
                                 LibraryDatabase.shared.upsertAssetMetadata(assetHash: hash, exif: exif)
                             }
                             if useHD,
@@ -1466,27 +1703,56 @@ final class GalleryStore: ObservableObject {
 
     // MARK: - Explicit Download to Apple Photos (Default JPG, Zero Prompt!)
 
+    private enum PhotoLibraryPrimarySource {
+        case file(URL)
+        case data(Data, fileName: String)
+    }
+
+    private func addPrimaryResource(_ source: PhotoLibraryPrimarySource, isVideo: Bool, to req: PHAssetCreationRequest) {
+        let opts = PHAssetResourceCreationOptions()
+        opts.shouldMoveFile = false
+        switch source {
+        case .file(let url):
+            req.addResource(with: isVideo ? .video : .photo, fileURL: url, options: opts)
+        case .data(let data, let fileName):
+            opts.originalFilename = fileName
+            req.addResource(with: .photo, data: data, options: opts)
+        }
+    }
+
     /// Saves ONLY when explicitly triggered by user Download.
     /// Default `format = .jpg` runs immediately with no prompt.
     func downloadAndSave(assets toDownload: [LibraryAsset], format: DownloadFormatOption = .jpg, lang: AppLanguage) {
         guard downloadJobTask == nil, !toDownload.isEmpty else { return }
 
-        // Allow saving from App Private Vault even when offline!
-        let canProceedOffline = toDownload.allSatisfy { $0.vaultCopyState == .ready && $0.vaultRelPath != nil }
-        guard client.isConnected || canProceedOffline else {
+        // Allow saving from App Private Vault or RAM-only full JPG LRU even when offline!
+        let canProceedLocally = toDownload.allSatisfy { asset in
+            if asset.vaultCopyState == .ready, let rel = asset.vaultRelPath, vault.vaultOriginalExists(relPath: rel) {
+                if asset.mediaType.isVideo { return true }
+                switch format {
+                case .jpg: return asset.vaultKind == .jpg
+                case .rawOnly: return asset.vaultKind == .raw
+                case .jpgAndRaw: return false
+                }
+            }
+            return format == .jpg && hasReusableInMemoryJPEG(for: asset)
+        }
+        guard client.isConnected || canProceedLocally else {
             showBanner(lang.t("Connect camera to download originals", "请先连接相机以下载原图"))
             return
         }
-        if isPreparingShareFile {
+        if !canProceedLocally && isPreparingShareFile {
             showBanner(lang.t("Wait for share preparation to finish", "请等待当前分享文件准备完成"))
             return
         }
 
-        activePreviewTask?.cancel()
-        if streamingKey != nil || isPrefetchingPreview || isFetchingThumbBatch || activeBackgroundCopyHash != nil {
-            client.cancelActiveTransfer()
-            streamingKey = nil
-            isPrefetchingPreview = false
+        if !canProceedLocally {
+            activePreviewTask?.cancel()
+            if streamingKey != nil || isPrefetchingPreview || isFetchingThumbBatch || activeBackgroundCopyHash != nil {
+                client.cancelActiveTransfer()
+                streamingKey = nil
+                isPrefetchingPreview = false
+            }
         }
 
         downloadJobTask = Task {
@@ -1530,7 +1796,7 @@ final class GalleryStore: ObservableObject {
                 let ref = liveRef(for: h)
 
                 do {
-                    // Fast path: if matching file already exists in App Private Vault and format is compatible, export locally!
+                    // Fast path 1: if matching file already exists in App Private Vault and format is compatible, export locally!
                     let vaultMatchesFormat: Bool = {
                         guard asset.vaultCopyState == .ready, let rel = asset.vaultRelPath, vault.vaultOriginalExists(relPath: rel) else {
                             return false
@@ -1543,12 +1809,25 @@ final class GalleryStore: ObservableObject {
                         }
                     }()
 
-                    var primaryURL: URL? = nil
+                    var primarySource: PhotoLibraryPrimarySource? = nil
                     var secondaryRawURL: URL? = nil
                     var saveAsVideo = asset.mediaType.isVideo
 
+                    let defaultJPGName = asset.mediaType.hasJPEG ? asset.primaryFileName : "\(asset.stem).JPG"
                     if vaultMatchesFormat, let rel = asset.vaultRelPath {
-                        primaryURL = vault.vaultOriginalURL(relPath: rel)
+                        primarySource = .file(vault.vaultOriginalURL(relPath: rel))
+                    } else if format == .jpg && !asset.mediaType.isVideo,
+                              let cachedJPEG = cache.inMemoryJPEG(for: h) {
+                        // Fast path 2: RAM-only full JPG LRU hit — zero camera transfer and zero temp file write!
+                        downloadTask = GalleryDownloadTaskState(
+                            fileName: defaultJPGName,
+                            receivedBytes: cachedJPEG.count,
+                            totalBytes: cachedJPEG.count,
+                            speedMBps: lastSpeedMBps,
+                            batchIndex: idx + 1,
+                            batchTotal: toDownload.count
+                        )
+                        primarySource = .data(cachedJPEG, fileName: defaultJPGName)
                     } else if let ref, client.isConnected {
                         if asset.mediaType.isVideo {
                             let fileName = asset.primaryFileName
@@ -1558,39 +1837,42 @@ final class GalleryStore: ObservableObject {
                                 speedMBps: lastSpeedMBps, batchIndex: idx + 1, batchTotal: toDownload.count
                             )
                             _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullRAW, fileName: fileName, dst: dst, batchIdx: idx + 1, batchTotal: toDownload.count)
-                            primaryURL = dst
+                            primarySource = .file(dst)
                             saveAsVideo = true
                         } else if format == .jpgAndRaw && asset.mediaType == .rawJpeg {
                             let jpgName = asset.primaryFileName
-                            let jpgDst = batchDir.appendingPathComponent(jpgName)
-                            _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullJPG, fileName: jpgName, dst: jpgDst, batchIdx: idx + 1, batchTotal: toDownload.count)
+                            if let cachedJPEG = cache.inMemoryJPEG(for: h) {
+                                // Skip re-downloading JPG; only stream paired RAW from camera.
+                                primarySource = .data(cachedJPEG, fileName: jpgName)
+                            } else {
+                                let jpgDst = batchDir.appendingPathComponent(jpgName)
+                                _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullJPG, fileName: jpgName, dst: jpgDst, batchIdx: idx + 1, batchTotal: toDownload.count)
+                                primarySource = .file(jpgDst)
+                            }
 
                             let rawName = asset.rawFileName
                             let rawDst = batchDir.appendingPathComponent(rawName)
                             _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullRAW, fileName: rawName, dst: rawDst, batchIdx: idx + 1, batchTotal: toDownload.count)
-
-                            primaryURL = jpgDst
                             secondaryRawURL = rawDst
                         } else if format == .rawOnly && asset.mediaType.hasRAW {
                             let rawName = asset.rawFileName
                             let rawDst = batchDir.appendingPathComponent(rawName)
                             _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullRAW, fileName: rawName, dst: rawDst, batchIdx: idx + 1, batchTotal: toDownload.count)
-                            primaryURL = rawDst
+                            primarySource = .file(rawDst)
                         } else {
                             // Default JPG (or embedded JPEG for RAW-only)
-                            let jpgName = asset.mediaType.hasJPEG ? asset.primaryFileName : "\(asset.stem).JPG"
-                            let jpgDst = batchDir.appendingPathComponent(jpgName)
-                            _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullJPG, fileName: jpgName, dst: jpgDst, batchIdx: idx + 1, batchTotal: toDownload.count)
-                            primaryURL = jpgDst
+                            let jpgDst = batchDir.appendingPathComponent(defaultJPGName)
+                            _ = try await streamFileWithProgress(objID: ref.objID, kind: .fullJPG, fileName: defaultJPGName, dst: jpgDst, batchIdx: idx + 1, batchTotal: toDownload.count)
+                            primarySource = .file(jpgDst)
                         }
                     } else {
                         continue
                     }
 
-                    guard let finalPrimary = primaryURL else { continue }
+                    guard let finalPrimary = primarySource else { continue }
 
                     let result = try await saveFilesToPhotoLibrary(
-                        primaryURL: finalPrimary,
+                        primary: finalPrimary,
                         pairedRawURL: secondaryRawURL,
                         isVideo: saveAsVideo,
                         album: targetAlbum
@@ -1603,13 +1885,22 @@ final class GalleryStore: ObservableObject {
                     var fallbackVaultKind: VaultMediaKind? = nil
                     if !saveAsVideo {
                         let encodedResult: (data: Data, isHEIC: Bool, gridThumb: UIImage?)? = await Task.detached(priority: .utility) {
-                            guard let encoded = GalleryImageCache.encodeHDImage(
-                                fromFile: finalPrimary,
-                                maxPixel: GalleryImageCache.hdMaxPixelSize,
-                                heicQuality: GalleryImageCache.hdHEICQuality
-                            ) else {
-                                return nil
+                            let encoded: (data: Data, isHEIC: Bool, decodedImage: UIImage)?
+                            switch finalPrimary {
+                            case .file(let url):
+                                encoded = GalleryImageCache.encodeHDImage(
+                                    fromFile: url,
+                                    maxPixel: GalleryImageCache.hdMaxPixelSize,
+                                    heicQuality: GalleryImageCache.hdHEICQuality
+                                )
+                            case .data(let data, _):
+                                encoded = GalleryImageCache.encodeHDImage(
+                                    from: data,
+                                    maxPixel: GalleryImageCache.hdMaxPixelSize,
+                                    heicQuality: GalleryImageCache.hdHEICQuality
+                                )
                             }
+                            guard let encoded else { return nil }
                             let gThumb = GalleryImageCache.decodeImage(from: encoded.data, maxPixel: 360)
                             return (encoded.data, encoded.isHEIC, gThumb)
                         }.value
@@ -1627,9 +1918,17 @@ final class GalleryStore: ObservableObject {
                         if !canUseAlbum && asset.vaultRelPath == nil {
                             let ext = format == .rawOnly && asset.mediaType.hasRAW ? "RW2" : "JPG"
                             let dst = vault.destinationURLForVault(assetHash: h, ext: ext)
-                            if (try? FileManager.default.copyItem(at: finalPrimary, to: dst.url)) != nil {
-                                fallbackVaultRel = dst.relPath
-                                fallbackVaultKind = (ext == "RW2") ? .raw : .jpg
+                            switch finalPrimary {
+                            case .file(let url):
+                                if (try? FileManager.default.copyItem(at: url, to: dst.url)) != nil {
+                                    fallbackVaultRel = dst.relPath
+                                    fallbackVaultKind = (ext == "RW2") ? .raw : .jpg
+                                }
+                            case .data(let data, _):
+                                if (try? data.write(to: dst.url, options: .atomic)) != nil {
+                                    fallbackVaultRel = dst.relPath
+                                    fallbackVaultKind = (ext == "RW2") ? .raw : .jpg
+                                }
                             }
                         }
                     }
@@ -1735,10 +2034,18 @@ final class GalleryStore: ObservableObject {
         // Small settle gap so any cancelled transfer unwinds cleanly on camera
         try? await Task.sleep(nanoseconds: 60_000_000)
 
+        var purgedThumbHashes: [String] = []
         defer {
             isDeletingFromCamera = false
             reloadLibraryFromDB()
-            refreshCacheSize()
+            if !purgedThumbHashes.isEmpty {
+                let toPurge = purgedThumbHashes
+                vault.deletePersistentThumbs(for: toPurge) { [weak self] in
+                    self?.refreshCacheSize()
+                }
+            } else {
+                refreshCacheSize()
+            }
         }
 
         var deletedHashes: [String] = []
@@ -1759,12 +2066,35 @@ final class GalleryStore: ObservableObject {
                     let remainingRefs = liveRefsByHash[h] ?? []
                     if remainingRefs.isEmpty {
                         liveRefsByHash.removeValue(forKey: h)
-                        // P2-10: Only mark deletedOnCamera once no dual-slot backup ref remains!
-                        db.markDeletedOnCamera(assetHash: h, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
                         deletedHashes.append(h)
-                        // Clean ephemeral preview ONLY if user has no local copy or collection membership
-                        if !asset.isLocallyAvailable && !asset.isFavorited && asset.collectionCount == 0 {
+
+                        let latestAsset = db.asset(for: h) ?? asset
+                        if !latestAsset.isLocallyAvailable {
+                            // Remove all phone-side previews/thumbnails for assets that were never downloaded.
+                            previewImages.removeValue(forKey: h)
+                            removeThumbnailFromMemory(for: h)
+                            pendingThumbHashes.removeAll { $0 == h }
+                            pendingThumbHashSet.remove(h)
+                            backgroundCopyQueue.removeAll { $0 == h }
                             cache.removePreview(for: h)
+                            cache.removeThumbnail(for: h)
+                            vault.deletePinnedPreview(for: h)
+                            purgedThumbHashes.append(h)
+
+                            if !latestAsset.isFavorited && latestAsset.collectionCount == 0 {
+                                metadataByKey.removeValue(forKey: h)
+                                cache.removeMetadata(for: h)
+                                _ = db.deleteUnreferencedAsset(assetHash: h)
+                            } else {
+                                db.markDeletedOnCamera(assetHash: h, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
+                                db.markPersistentThumb(assetHash: h, hasThumb: false)
+                                if latestAsset.vaultCopyState != .none && latestAsset.vaultCopyState != .ready {
+                                    db.updateVaultCopyState(assetHash: h, state: .none)
+                                }
+                            }
+                        } else {
+                            // P2-10: Keep already-downloaded phone copies untouched.
+                            db.markDeletedOnCamera(assetHash: h, remainingMediaType: 0, newJpgSize: 0, newRawSize: 0)
                         }
                     }
                 } else {
@@ -1814,8 +2144,8 @@ final class GalleryStore: ObservableObject {
 
         if !deletedHashes.isEmpty {
             showBanner(lang.t(
-                "Deleted \(deletedHashes.count) photo(s) from camera (phone copies kept)",
-                "已从相机删除 \(deletedHashes.count) 张（手机本地副本保留）"
+                "Deleted \(deletedHashes.count) photo(s) from camera",
+                "已从相机删除 \(deletedHashes.count) 张照片"
             ))
         } else if skippedProtected > 0 {
             showBanner(lang.t(
@@ -1853,6 +2183,18 @@ final class GalleryStore: ObservableObject {
         if let phID = asset.phAssetLocalID,
            let url = await vault.exportPhotosAssetToTemp(localIdentifier: phID, preferredFileName: shareName) {
             return url
+        }
+
+        // 2.5. RAM-only full JPG LRU hit (prefer full-resolution JPG over 1620×1080 HEIC fallback!)
+        if !asset.mediaType.isVideo, let cachedJPEG = cache.inMemoryJPEG(for: h) {
+            let shareDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LuminolShare-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+            let dst = shareDir.appendingPathComponent(shareName)
+            if (try? cachedJPEG.write(to: dst, options: .atomic)) != nil {
+                return dst
+            }
+            try? FileManager.default.removeItem(at: shareDir)
         }
 
         // 3. Persistent HD thumb, pinned preview, or ephemeral preview cache
@@ -2000,7 +2342,7 @@ final class GalleryStore: ObservableObject {
     }
 
     private func saveFilesToPhotoLibrary(
-        primaryURL: URL,
+        primary: PhotoLibraryPrimarySource,
         pairedRawURL: URL?,
         isVideo: Bool,
         album: PHAssetCollection?
@@ -2011,9 +2353,7 @@ final class GalleryStore: ObservableObject {
             do {
                 try await PHPhotoLibrary.shared().performChanges {
                     let req = PHAssetCreationRequest.forAsset()
-                    let optsJ = PHAssetResourceCreationOptions()
-                    optsJ.shouldMoveFile = false
-                    req.addResource(with: .photo, fileURL: primaryURL, options: optsJ)
+                    self.addPrimaryResource(primary, isVideo: false, to: req)
                     let optsR = PHAssetResourceCreationOptions()
                     optsR.shouldMoveFile = false
                     req.addResource(with: .alternatePhoto, fileURL: rawURL, options: optsR)
@@ -2029,9 +2369,7 @@ final class GalleryStore: ObservableObject {
                 var jpgID: String?
                 try await PHPhotoLibrary.shared().performChanges {
                     let reqJ = PHAssetCreationRequest.forAsset()
-                    let optsJ = PHAssetResourceCreationOptions()
-                    optsJ.shouldMoveFile = false
-                    reqJ.addResource(with: .photo, fileURL: primaryURL, options: optsJ)
+                    self.addPrimaryResource(primary, isVideo: false, to: reqJ)
                     jpgID = reqJ.placeholderForCreatedAsset?.localIdentifier
 
                     let reqR = PHAssetCreationRequest.forAsset()
@@ -2057,9 +2395,7 @@ final class GalleryStore: ObservableObject {
             do {
                 try await PHPhotoLibrary.shared().performChanges {
                     let req = PHAssetCreationRequest.forAsset()
-                    let opts = PHAssetResourceCreationOptions()
-                    opts.shouldMoveFile = false
-                    req.addResource(with: isVideo ? .video : .photo, fileURL: primaryURL, options: opts)
+                    self.addPrimaryResource(primary, isVideo: isVideo, to: req)
                     createdID = req.placeholderForCreatedAsset?.localIdentifier
                     if let placeholder = req.placeholderForCreatedAsset,
                        let albumReq = PHAssetCollectionChangeRequest(for: album) {
@@ -2075,9 +2411,7 @@ final class GalleryStore: ObservableObject {
         var createdID: String?
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetCreationRequest.forAsset()
-            let opts = PHAssetResourceCreationOptions()
-            opts.shouldMoveFile = false
-            req.addResource(with: isVideo ? .video : .photo, fileURL: primaryURL, options: opts)
+            self.addPrimaryResource(primary, isVideo: isVideo, to: req)
             createdID = req.placeholderForCreatedAsset?.localIdentifier
         }
         return (createdID, false)

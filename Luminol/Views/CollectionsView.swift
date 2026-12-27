@@ -1,126 +1,148 @@
 import SwiftUI
 
 /// Shared grid cell used across All Photos, Downloaded, Collections, and Collection Detail views.
-struct LibraryGridCell: View {
+struct LibraryGridCell: View, Equatable {
     let asset: LibraryAsset
     let thumbnail: UIImage?
     let isLiveOnCamera: Bool
     let isCopyingToVault: Bool
     let isSelecting: Bool
     let isSelected: Bool
+    var fixedSize: CGFloat? = nil
+
+    static func == (lhs: LibraryGridCell, rhs: LibraryGridCell) -> Bool {
+        lhs.asset == rhs.asset
+            && lhs.thumbnail === rhs.thumbnail
+            && lhs.isLiveOnCamera == rhs.isLiveOnCamera
+            && lhs.isCopyingToVault == rhs.isCopyingToVault
+            && lhs.isSelecting == rhs.isSelecting
+            && lhs.isSelected == rhs.isSelected
+            && lhs.fixedSize == rhs.fixedSize
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.white.opacity(0.06)
+        if let size = fixedSize {
+            cellContent(side: size)
+                .frame(width: size, height: size)
+                .clipped()
+        } else {
+            GeometryReader { geo in
+                cellContent(side: geo.size.width)
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .clipped()
+        }
+    }
 
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.width)
-                        .clipped()
-                } else {
-                    Image(systemName: asset.mediaType.isVideo ? "video" : "photo")
-                        .font(.title3)
-                        .foregroundStyle(.secondary.opacity(0.45))
-                }
+    @ViewBuilder
+    private func cellContent(side: CGFloat) -> some View {
+        ZStack {
+            Color.white.opacity(0.06)
 
-                // Dim subtle cue when photo was removed from camera (local copy preserved)
-                if asset.cameraStatus == .deletedOnCamera && asset.isLocallyAvailable {
-                    Color.black.opacity(0.12)
-                }
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: side, height: side)
+                    .clipped()
+            } else {
+                Image(systemName: asset.mediaType.isVideo ? "video" : "photo")
+                    .font(.title3)
+                    .foregroundStyle(.secondary.opacity(0.45))
+            }
 
-                VStack {
-                    HStack(spacing: 4) {
-                        if let badge = asset.mediaType.badgeText {
-                            Text(badge)
-                                .font(.system(size: 9, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.68))
-                                .foregroundStyle(.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                        if asset.isProtected && isLiveOnCamera {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 8))
-                                .padding(3)
-                                .background(Color.black.opacity(0.68))
-                                .foregroundStyle(.yellow)
-                                .clipShape(Circle())
-                        }
-                        Spacer()
-                        if isSelecting {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .font(.body)
-                                .foregroundStyle(isSelected ? Color.accentColor : Color.white.opacity(0.85))
-                                .shadow(radius: 2)
-                        } else if asset.downloadedToPhotos {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                                .shadow(radius: 2)
-                        } else if isCopyingToVault || asset.vaultCopyState == .queued {
-                            ProgressView()
-                                .scaleEffect(0.55)
-                                .tint(.white)
-                                .padding(3)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(Circle())
-                        } else if asset.vaultCopyState == .ready {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.cyan)
-                                .shadow(radius: 2)
-                        }
+            // Dim subtle cue when photo was removed from camera (local copy preserved)
+            if asset.cameraStatus == .deletedOnCamera && asset.isLocallyAvailable {
+                Color.black.opacity(0.12)
+            }
+
+            VStack {
+                HStack(spacing: 4) {
+                    if let badge = asset.mediaType.badgeText {
+                        Text(badge)
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.68))
+                            .foregroundStyle(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    if asset.isProtected && isLiveOnCamera {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8))
+                            .padding(3)
+                            .background(Color.black.opacity(0.68))
+                            .foregroundStyle(.yellow)
+                            .clipShape(Circle())
                     }
                     Spacer()
-                    HStack(spacing: 4) {
-                        if asset.hasGPS {
-                            Image(systemName: "location.fill")
-                                .font(.system(size: 9))
-                                .padding(4)
-                                .background(Color.black.opacity(0.62))
-                                .foregroundStyle(.green)
-                                .clipShape(Circle())
-                        }
-                        if asset.cameraStatus == .deletedOnCamera {
-                            Image(systemName: "iphone")
-                                .font(.system(size: 8, weight: .bold))
-                                .padding(3)
-                                .background(Color.orange.opacity(0.82))
-                                .foregroundStyle(.black)
-                                .clipShape(Circle())
-                        }
-                        Spacer()
-                        if asset.isFavorited {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.red)
-                                .shadow(color: .black.opacity(0.75), radius: 2)
-                        }
-                        if isLiveOnCamera && asset.lastSlotIndex == 1 {
-                            Text("SD2")
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.black.opacity(0.62))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                        }
+                    if isSelecting {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.body)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.white.opacity(0.85))
+                            .shadow(radius: 2)
+                    } else if asset.downloadedToPhotos {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                            .shadow(radius: 2)
+                    } else if isCopyingToVault || asset.vaultCopyState == .queued {
+                        ProgressView()
+                            .scaleEffect(0.55)
+                            .tint(.white)
+                            .padding(3)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(Circle())
+                    } else if asset.vaultCopyState == .ready {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
+                            .shadow(radius: 2)
                     }
                 }
-                .padding(5)
-
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 2)
-                        .stroke(Color.accentColor, lineWidth: 3)
+                Spacer()
+                HStack(spacing: 4) {
+                    if asset.hasGPS {
+                        Image(systemName: "location.fill")
+                            .font(.system(size: 9))
+                            .padding(4)
+                            .background(Color.black.opacity(0.62))
+                            .foregroundStyle(.green)
+                            .clipShape(Circle())
+                    }
+                    if asset.cameraStatus == .deletedOnCamera {
+                        Image(systemName: "iphone")
+                            .font(.system(size: 8, weight: .bold))
+                            .padding(3)
+                            .background(Color.orange.opacity(0.82))
+                            .foregroundStyle(.black)
+                            .clipShape(Circle())
+                    }
+                    Spacer()
+                    if asset.isFavorited {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                            .shadow(color: .black.opacity(0.75), radius: 2)
+                    }
+                    if isLiveOnCamera && asset.lastSlotIndex == 1 {
+                        Text("SD2")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.black.opacity(0.62))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
                 }
             }
+            .padding(5)
+
+            if isSelected {
+                RoundedRectangle(cornerRadius: 2)
+                    .stroke(Color.accentColor, lineWidth: 3)
+            }
         }
-        .aspectRatio(1, contentMode: .fit)
-        .clipped()
     }
 }
 
@@ -198,10 +220,7 @@ struct CameraDeleteConfirmationModifier: ViewModifier {
                     let protNote = protectedCount > 0
                         ? lang.t("\n\(protectedCount) locked photo(s) will be skipped.", "\n将自动跳过 \(protectedCount) 张已加锁照片。")
                         : ""
-                    Text(lang.t(
-                        "\(summaryLine(for: deletableAssets))\(protNote)\n\nDownloaded copies and Collections on your iPhone will NOT be deleted.",
-                        "\(summaryLine(for: deletableAssets))\(protNote)\n\n手机上已下载的照片和收藏集副本不会被删除。"
-                    ))
+                    Text("\(summaryLine(for: deletableAssets))\(protNote)")
                 }
             }
             .alert(

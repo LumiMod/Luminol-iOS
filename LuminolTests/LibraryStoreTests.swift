@@ -429,4 +429,145 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(sel, ["h0"])
         state.end()
     }
+
+    func testInMemoryDataLRUEvictionRecencyAndLimits() {
+        let lru = InMemoryDataLRU(maxBytes: 10)
+        let d4a = Data(repeating: 0x01, count: 4)
+        let d4b = Data(repeating: 0x02, count: 4)
+        let d4c = Data(repeating: 0x03, count: 4)
+        let d3 = Data(repeating: 0x04, count: 3)
+
+        // Empty and oversize entries are rejected without evicting existing data
+        XCTAssertFalse(lru.insert(Data(), for: "empty"))
+        XCTAssertTrue(lru.insert(d4a, for: "a"))
+        XCTAssertTrue(lru.insert(d4b, for: "b"))
+        XCTAssertEqual(lru.totalBytes, 8)
+        XCTAssertEqual(lru.count, 2)
+        XCTAssertFalse(lru.insert(Data(repeating: 0xFF, count: 11), for: "too-big"))
+        XCTAssertEqual(lru.totalBytes, 8)
+        XCTAssertTrue(lru.contains("a"))
+        XCTAssertTrue(lru.contains("b"))
+
+        // contains() does NOT alter recency; data(for:) promotes "a" -> MRU so "b" is evicted next
+        XCTAssertEqual(lru.data(for: "a"), d4a)
+        XCTAssertTrue(lru.insert(d4c, for: "c"))
+        XCTAssertEqual(lru.totalBytes, 8)
+        XCTAssertTrue(lru.contains("a"))
+        XCTAssertFalse(lru.contains("b"))
+        XCTAssertTrue(lru.contains("c"))
+
+        // touch() promotes "a" -> MRU so "c" is evicted when inserting "d"
+        lru.touch("a")
+        XCTAssertTrue(lru.insert(d3, for: "d")) // 4+4+3=11 > 10 -> evicts "c"
+        XCTAssertEqual(lru.totalBytes, 7)
+        XCTAssertTrue(lru.contains("a"))
+        XCTAssertFalse(lru.contains("c"))
+        XCTAssertTrue(lru.contains("d"))
+
+        // Overwriting an existing key updates byte count accurately
+        let d6 = Data(repeating: 0x05, count: 6)
+        XCTAssertTrue(lru.insert(d6, for: "a")) // 6+3=9 <= 10
+        XCTAssertEqual(lru.totalBytes, 9)
+        XCTAssertEqual(lru.data(for: "a"), d6)
+
+        // remove() and removeAll() reset accounting cleanly
+        lru.remove(for: "d")
+        XCTAssertEqual(lru.totalBytes, 6)
+        XCTAssertEqual(lru.count, 1)
+        lru.removeAll()
+        XCTAssertEqual(lru.totalBytes, 0)
+        XCTAssertEqual(lru.count, 0)
+    }
+
+    func testGalleryImageCacheInMemoryJPEGPersistsAfterHEICEncodingAndNeverWritesToDisk() throws {
+        let testKey = "unit_test_lru_\(UUID().uuidString)"
+        let cache = GalleryImageCache.shared
+        defer { cache.removeInMemoryJPEG(for: testKey) }
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let img = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 1600), format: fmt).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 2400, height: 1600))
+        }
+        let jpegData = try XCTUnwrap(img.jpegData(compressionQuality: 0.85))
+        let beforeBytes = cache.inMemoryJPEGBytes
+
+        XCTAssertTrue(cache.storeInMemoryJPEG(jpegData, for: testKey))
+        XCTAssertEqual(cache.inMemoryJPEGBytes, beforeBytes + jpegData.count)
+        XCTAssertNil(cache.previewDataURL(for: testKey))
+
+        // Encode 1620×1080 HEIC and persist to a temp vault — RAM JPG must remain intact and untouched on cache disk
+        let vaultDir = tempDir.appendingPathComponent("vault_lru", isDirectory: true)
+        let vault = LocalMediaVault(rootURL: vaultDir)
+        let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpegData))
+        vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: testKey, sync: true)
+
+        XCTAssertEqual(cache.inMemoryJPEG(for: testKey), jpegData)
+        XCTAssertNil(cache.previewDataURL(for: testKey))
+
+        // Also ensure GalleryImageCache.maxInMemoryJPEGBytes is exactly 100 MiB
+        XCTAssertEqual(GalleryImageCache.maxInMemoryJPEGBytes, 100 * 1024 * 1024)
+    }
+
+    func testDeleteUnreferencedAssetAndLocalPreviewCleanup() throws {
+        let plain = makeItem(objID: 1, stem: "P1000901", wallClock: "20261227_160001")
+        let downloaded = makeItem(objID: 2, stem: "P1000902", wallClock: "20261227_160002")
+        let vaulted = makeItem(objID: 3, stem: "P1000903", wallClock: "20261227_160003")
+        let fav = makeItem(objID: 4, stem: "P1000904", wallClock: "20261227_160004")
+        let inCol = makeItem(objID: 5, stem: "P1000905", wallClock: "20261227_160005")
+        _ = db.reconcileCatalog(liveItems: [plain, downloaded, vaulted, fav, inCol], scannedSlots: [0], cameraID: "S5")
+
+        db.markDownloadedToPhotos(assetHash: downloaded.assetHash, phAssetLocalID: "ph-keep")
+        db.updateVaultCopyState(assetHash: vaulted.assetHash, state: .ready, relPath: "originals/keep.JPG", kind: .jpg)
+        _ = db.toggleFavorite(assetHash: fav.assetHash)
+        let col = db.createCollection(title: "Saved")
+        db.addAssets([inCol.assetHash], toCollection: col.id)
+
+        XCTAssertTrue(db.deleteUnreferencedAsset(assetHash: plain.assetHash))
+        XCTAssertNil(db.asset(for: plain.assetHash))
+        XCTAssertFalse(db.deleteUnreferencedAsset(assetHash: downloaded.assetHash))
+        XCTAssertFalse(db.deleteUnreferencedAsset(assetHash: vaulted.assetHash))
+        XCTAssertFalse(db.deleteUnreferencedAsset(assetHash: fav.assetHash))
+        XCTAssertFalse(db.deleteUnreferencedAsset(assetHash: inCol.assetHash))
+        XCTAssertNotNil(db.asset(for: downloaded.assetHash))
+        XCTAssertNotNil(db.asset(for: vaulted.assetHash))
+        XCTAssertNotNil(db.asset(for: fav.assetHash))
+        XCTAssertNotNil(db.asset(for: inCol.assetHash))
+
+        // Verify local preview/thumb/LRU cleanup removes every tier for an un-downloaded photo
+        let key = "unit_test_del_preview_\(UUID().uuidString)"
+        let cache = GalleryImageCache.shared
+        defer {
+            cache.removePreview(for: key)
+            cache.removeThumbnail(for: key)
+        }
+        let vaultDir = tempDir.appendingPathComponent("vault_del", isDirectory: true)
+        let vault = LocalMediaVault(rootURL: vaultDir)
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let img = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480), format: fmt).image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
+        }
+        let jpgData = try XCTUnwrap(img.jpegData(compressionQuality: 0.8))
+        let encoded = try XCTUnwrap(GalleryImageCache.encodeHDImage(from: jpgData))
+
+        cache.storeInMemoryJPEG(jpgData, for: key)
+        cache.cacheDecodedThumbnail(img, for: key)
+        cache.storePreviewEncoded(encoded.data, isHEIC: encoded.isHEIC, decodedImage: img, for: key)
+        vault.storePersistentThumb(data: jpgData, for: key, sync: true)
+        vault.storePersistentHDThumb(data: encoded.data, isHEIC: encoded.isHEIC, for: key, sync: true)
+
+        cache.removePreview(for: key)
+        cache.removeThumbnail(for: key)
+        vault.deletePersistentThumb(for: key, sync: true)
+
+        XCTAssertNil(cache.inMemoryJPEG(for: key))
+        XCTAssertNil(cache.memoryThumbnail(for: key))
+        XCTAssertNil(cache.memoryPreview(for: key))
+        XCTAssertFalse(vault.hasPersistentThumb(for: key))
+        XCTAssertFalse(vault.hasPersistentHDThumb(for: key))
+    }
 }

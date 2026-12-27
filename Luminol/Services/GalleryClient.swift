@@ -252,14 +252,14 @@ final class GalleryClient: @unchecked Sendable {
         kind: GalleryProtocol.AssetKind,
         emitPrefixData: Bool,
         onStreamUpdate: @escaping @Sendable (_ prefixData: Data?, _ receivedBytes: Int, _ totalBytes: Int, _ speedMBps: Double) -> Void
-    ) async throws -> (data: Data, speedMBps: Double) {
+    ) async throws -> (data: Data, speedMBps: Double, deliveredKind: GalleryProtocol.AssetKind, expectedSize: Int) {
         let startEpoch = currentCancelEpoch()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 ioQueue.async {
                     do {
                         var full = Data()
-                        let speed = try self.streamAssetInternal(
+                        let result = try self.streamAssetInternal(
                             objID: objID,
                             kind: kind,
                             startEpoch: startEpoch,
@@ -276,7 +276,7 @@ final class GalleryClient: @unchecked Sendable {
                                 onStreamUpdate(nil, received, totalSize, mbps)
                             }
                         )
-                        cont.resume(returning: (full, speed))
+                        cont.resume(returning: (full, result.speedMBps, result.deliveredKind, result.expectedSize))
                     } catch {
                         self.handleFatalIfNeeded(error)
                         cont.resume(throwing: self.isCancelled(since: startEpoch) ? GalleryClientError.cancelled : error)
@@ -305,7 +305,7 @@ final class GalleryClient: @unchecked Sendable {
                         FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
                         let fh = try FileHandle(forWritingTo: destinationURL)
                         handle = fh
-                        let speed = try self.streamAssetInternal(
+                        let result = try self.streamAssetInternal(
                             objID: objID,
                             kind: kind,
                             startEpoch: startEpoch,
@@ -322,7 +322,7 @@ final class GalleryClient: @unchecked Sendable {
                         )
                         try fh.close()
                         handle = nil
-                        cont.resume(returning: speed)
+                        cont.resume(returning: result.speedMBps)
                     } catch {
                         try? handle?.close()
                         try? FileManager.default.removeItem(at: destinationURL)
@@ -432,7 +432,7 @@ final class GalleryClient: @unchecked Sendable {
         prepareSink: (Int) throws -> Void,
         writeChunk: (_ chunk: Data, _ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double, _ emitProgress: Bool) throws -> Void,
         onProgressOnly: @escaping (_ totalReceived: Int, _ totalSize: Int, _ speedMBps: Double) -> Void
-    ) throws -> Double {
+    ) throws -> (speedMBps: Double, deliveredKind: GalleryProtocol.AssetKind, expectedSize: Int) {
         try checkNotCancelled(since: startEpoch)
         let payload = GalleryProtocol.encodeGetAssetPayload(objID: objID, kind: kind)
         var frame: GalleryProtocol.Frame? = nil
@@ -551,8 +551,11 @@ final class GalleryClient: @unchecked Sendable {
         }
 
         completed = true
+        guard totalSize == 0 || totalWritten == totalSize else {
+            throw GalleryClientError.protocolError("Incomplete transfer (\(totalWritten)/\(totalSize) B)")
+        }
         let totalElapsed = max(0.001, CFAbsoluteTimeGetCurrent() - tStart)
-        return (Double(totalWritten) / 1_048_576.0) / totalElapsed
+        return ((Double(totalWritten) / 1_048_576.0) / totalElapsed, meta.assetKind, totalSize)
     }
 
     private func connectSync(host: String, port: UInt16, preferHighSpeed: Bool) throws -> GalleryProtocol.HelloResponse {
