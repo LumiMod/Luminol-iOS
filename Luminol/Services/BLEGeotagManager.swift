@@ -5,6 +5,27 @@ import Combine
 import NetworkExtension
 import UIKit
 
+enum CameraWifiProbeState: Equatable {
+    case disconnected
+    case probing
+    case confirmed(transport: String)
+    case noResponse
+
+    var isConfirmed: Bool {
+        if case .confirmed = self { return true }
+        return false
+    }
+
+    var debugLabel: String {
+        switch self {
+        case .disconnected:          return "disc"
+        case .probing:               return "probing"
+        case .confirmed(let xport):  return "ok(\(xport))"
+        case .noResponse:            return "no_rsp"
+        }
+    }
+}
+
 enum CameraWifiJoinPhase: Equatable {
     case idle
     case requestingCamera(bandGHz: Int)
@@ -144,6 +165,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     // Live Sync & Telemetry State
     @Published private(set) var cameraStatus: GeotagProtocol.CameraStatus?
     @Published private(set) var cameraSupportsWifiControl: Bool = false
+    @Published private(set) var wifiProbeState: CameraWifiProbeState = .disconnected
     @Published private(set) var cameraWifiStatus: GeotagProtocol.CameraWifiStatus?
     @Published private(set) var wifiJoinPhase: CameraWifiJoinPhase = .idle
     @Published private(set) var lastJoinedHotspotSSID: String?
@@ -192,6 +214,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private var wifiTruncReadKey: UInt16 = 0xFFFF
     private var wifiWaiters: [UUID: (predicate: (GeotagProtocol.CameraWifiStatus) -> Bool, resume: (GeotagProtocol.CameraWifiStatus?) -> Void)] = [:]
     private var wifiWorkflowTask: Task<Void, Never>?
+    private var wifiProbeTask: Task<Void, Never>?
     private var wifiWorkflowGen: UInt64 = 0
 
     private var latestLocation: CLLocation?
@@ -459,6 +482,8 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.wifiWorkflowTask?.cancel()
                 self.wifiWorkflowTask = nil
+                self.wifiProbeTask?.cancel()
+                self.wifiProbeTask = nil
                 self.wifiWorkflowGen &+= 1
                 self.locationService.stop()
                 self.gpsRunning = false
@@ -478,6 +503,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 self.totalFixesSent = 0
                 self.totalClocksSent = 0
                 self.cameraSupportsWifiControl = false
+                self.wifiProbeState = .disconnected
                 self.cameraWifiStatus = nil
                 self.lastJoinedHotspotSSID = nil
                 self.wifiJoinPhase = .idle
@@ -551,34 +577,82 @@ final class BLEGeotagManager: NSObject, ObservableObject {
 
     // MARK: - BLE Remote Wi-Fi Control & Auto-Join
 
+    /// Write a Wi-Fi control command on `bleQueue`.
+    /// Uses native `7C4E0005` when discovered; otherwise automatically falls back to the
+    /// zero-cache 6-byte `"WF"` tunnel over `7C4E0003` (`TIME_SYNC`) so stale iOS GATT caches
+    /// can NEVER block remote Wi-Fi control!
     private func writeWifiCommandLocked(
         op: GeotagProtocol.WifiControlOp,
-        flags: GeotagProtocol.WifiControlCmdFlags
+        flags: GeotagProtocol.WifiControlCmdFlags,
+        seqOverride: UInt8? = nil
     ) -> UInt8? {
-        guard let p = activePeripheral, p.state == .connected, let ch = wifiCtrlChar else {
-            return nil
+        guard let p = activePeripheral, p.state == .connected else { return nil }
+        let seq: UInt8
+        if let fixed = seqOverride {
+            seq = fixed
+        } else {
+            wifiCmdSeq &+= 1
+            if wifiCmdSeq == 0 { wifiCmdSeq = 1 }
+            seq = wifiCmdSeq
+            wifiTruncReadKey = 0xFFFF
         }
-        wifiCmdSeq &+= 1
-        if wifiCmdSeq == 0 { wifiCmdSeq = 1 }
-        let seq = wifiCmdSeq
-        wifiTruncReadKey = 0xFFFF
-        let pkt = GeotagProtocol.encodeWifiCommand(op: op, flags: flags, seq: seq)
-        let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
-            ? .withResponse : .withoutResponse
-        p.writeValue(pkt, for: ch, type: writeType)
-        appendLog("TX WIFI_CTRL op=\(op.rawValue) flags=0x\(String(format: "%02X", flags.rawValue)) seq=\(seq)")
-        return seq
+
+        if let ch = wifiCtrlChar {
+            let pkt = GeotagProtocol.encodeWifiCommand(op: op, flags: flags, seq: seq)
+            let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
+                ? .withResponse : .withoutResponse
+            p.writeValue(pkt, for: ch, type: writeType)
+            appendLog("TX WIFI_CTRL[7C4E0005] op=\(op.rawValue) flags=0x\(String(format: "%02X", flags.rawValue)) seq=\(seq)")
+            return seq
+        } else if let tunCh = timeSyncChar {
+            let pkt = GeotagProtocol.encodeTunneledWifiCommand(op: op, flags: flags, seq: seq)
+            let writeType: CBCharacteristicWriteType = tunCh.properties.contains(.write)
+                ? .withResponse : .withoutResponse
+            p.writeValue(pkt, for: tunCh, type: writeType)
+            appendLog("TX WIFI_CTRL[tunnel:03] op=\(op.rawValue) flags=0x\(String(format: "%02X", flags.rawValue)) seq=\(seq)")
+            return seq
+        }
+        return nil
+    }
+
+    /// Actively probe the camera over BLE right after connect (never relying on iOS GATT cache).
+    /// Sends `QUERY` via `7C4E0005` (or `"WF"` tunnel on `7C4E0003`) and confirms capability on live reply.
+    func probeCameraWifiCapability() {
+        DispatchQueue.main.async {
+            self.wifiProbeTask?.cancel()
+            guard self.phase.isConnected else {
+                self.wifiProbeState = .disconnected
+                return
+            }
+            if !self.wifiProbeState.isConfirmed {
+                self.wifiProbeState = .probing
+            }
+            self.wifiProbeTask = Task { [weak self] in
+                guard let self else { return }
+                let res = await self.sendAndWaitForWifiStatus(
+                    op: .query,
+                    flags: [],
+                    timeoutSeconds: 3.5,
+                    pollDelays: [1.2, 2.4]
+                ) { st, seq in
+                    st.lastSeq == seq || st.protoVersion == GeotagProtocol.wifiProtoVersion
+                }
+                guard !Task.isCancelled else { return }
+                if case .received = res {
+                    return // `handleWifiStatusData` already published `.confirmed`
+                }
+                await MainActor.run {
+                    if self.phase.isConnected && !self.wifiProbeState.isConfirmed {
+                        self.wifiProbeState = .noResponse
+                    }
+                }
+                self.appendLog("WIFI_CTRL active probe timed out (update camera geotag.s5p?)")
+            }
+        }
     }
 
     func queryCameraWifiStatus() {
-        bleQueue.async { [weak self] in
-            guard let self, self.writeWifiCommandLocked(op: .query, flags: []) != nil,
-                  let p = self.activePeripheral, let ch = self.wifiCtrlChar,
-                  ch.properties.contains(.read) else {
-                return
-            }
-            p.readValue(for: ch)
-        }
+        probeCameraWifiCapability()
     }
 
     /// Clear any stale failure banner & scrub cached AP PSK once the album connects (auto or manual).
@@ -614,10 +688,10 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         guard !wifiJoinPhase.isBusy else { return }
         let targetBand = (band == 2) ? 2 : 5
         let lang = appLanguage
-        guard phase.isConnected, cameraSupportsWifiControl else {
+        guard phase.isConnected else {
             wifiJoinPhase = .failed(lang.t(
-                "Camera Bluetooth Wi-Fi control is not connected.",
-                "相机蓝牙未连接或当前固件不支持蓝牙遥控 Wi-Fi。"
+                "Connect your camera over Bluetooth first.",
+                "请先通过蓝牙连接相机。"
             ))
             return
         }
@@ -922,7 +996,8 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                     }
 
                     // Peek next seq before write so waiter can be registered BEFORE writeValue (zero race gap!)
-                    guard self.activePeripheral?.state == .connected, self.wifiCtrlChar != nil else {
+                    guard self.activePeripheral?.state == .connected,
+                          (self.wifiCtrlChar != nil || self.timeSyncChar != nil) else {
                         cont.resume(returning: .sendFailed)
                         return
                     }
@@ -939,9 +1014,13 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                     for d in pollDelays {
                         let pw = DispatchWorkItem { [weak self] in
                             guard let self, self.wifiWaiters[waiterID] != nil,
-                                  let per = self.activePeripheral, per.state == .connected,
-                                  let wc = self.wifiCtrlChar, wc.properties.contains(.read) else { return }
-                            per.readValue(for: wc)
+                                  let per = self.activePeripheral, per.state == .connected else { return }
+                            if let wc = self.wifiCtrlChar, wc.properties.contains(.read) {
+                                per.readValue(for: wc)
+                            } else {
+                                // Tunnel mode: send silent QUERY(seq=0) so camera notifies current status on 7C4E0004
+                                _ = self.writeWifiCommandLocked(op: .query, flags: [], seqOverride: 0)
+                            }
                         }
                         pollWorks.append(pw)
                         self.bleQueue.asyncAfter(deadline: .now() + d, execute: pw)
@@ -1040,12 +1119,10 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         if let st = cameraStatus {
             lines.append("CamStatus: v\(st.protoVersion) flags=0x\(String(format: "%02X", st.flags.rawValue)) age=\(st.fixAgeSeconds.map { "\($0)s" } ?? "nil") gpsRx=\(st.gpsRxCount) clkRx=\(st.clkSyncCount)")
         }
-        if cameraSupportsWifiControl {
-            if let ws = cameraWifiStatus {
-                lines.append("WifiCtrl: st=\(ws.state.rawValue) band=\(ws.bandGHz)G ch=\(ws.channel) ip=\(ws.ipAddress.isEmpty ? "-" : ws.ipAddress):\(ws.tcpPort) ssid=\(ws.ssid.isEmpty ? "-" : ws.ssid) fl=0x\(String(format: "%02X", ws.flags.rawValue)) err=\(ws.errCode.rawValue) seq=\(ws.lastSeq) lastAP=\(lastJoinedHotspotSSID ?? "-")")
-            } else {
-                lines.append("WifiCtrl: supported (no status yet) lastAP=\(lastJoinedHotspotSSID ?? "-")")
-            }
+        if let ws = cameraWifiStatus {
+            lines.append("WifiCtrl: probe=\(wifiProbeState.debugLabel) st=\(ws.state.rawValue) band=\(ws.bandGHz)G ch=\(ws.channel) ip=\(ws.ipAddress.isEmpty ? "-" : ws.ipAddress):\(ws.tcpPort) ssid=\(ws.ssid.isEmpty ? "-" : ws.ssid) fl=0x\(String(format: "%02X", ws.flags.rawValue)) err=\(ws.errCode.rawValue) seq=\(ws.lastSeq) lastAP=\(lastJoinedHotspotSSID ?? "-")")
+        } else {
+            lines.append("WifiCtrl: probe=\(wifiProbeState.debugLabel) (no status yet) lastAP=\(lastJoinedHotspotSSID ?? "-")")
         }
         lines.append("--- Logs (\(logs.count)) ---")
         for e in logs {
@@ -1375,6 +1452,9 @@ final class BLEGeotagManager: NSObject, ObservableObject {
            abs(cached.timestamp.timeIntervalSinceNow) <= 60 {
             sendGPSFix(cached, reason: "cached")
         }
+
+        // 3. Actively probe camera Wi-Fi control capability over BLE (bypasses iOS GATT cache!).
+        probeCameraWifiCapability()
     }
 
     private func updateCharFlags() {
@@ -1594,12 +1674,15 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
         DispatchQueue.main.async {
             self.wifiWorkflowTask?.cancel()
             self.wifiWorkflowTask = nil
+            self.wifiProbeTask?.cancel()
+            self.wifiProbeTask = nil
             self.wifiWorkflowGen &+= 1
             // Immediately power off iPhone GPS when camera turns off / disconnects -> 0% GPS drain!
             self.locationService.stop()
             self.gpsRunning = false
             self.cameraStatus = nil
             self.cameraSupportsWifiControl = false
+            self.wifiProbeState = .disconnected
             self.cameraWifiStatus = nil
             if self.wifiJoinPhase.isBusy {
                 self.wifiJoinPhase = .idle
@@ -1718,6 +1801,42 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         }
     }
 
+    private func handleDecodedWifiStatus(
+        _ wifiSt: GeotagProtocol.CameraWifiStatus,
+        viaTunnel: Bool,
+        rawByteCount: Int,
+        peripheral: CBPeripheral,
+        characteristic: CBCharacteristic
+    ) {
+        if wifiSt.isTruncated {
+            let key = (UInt16(wifiSt.lastSeq) << 8) | UInt16(wifiSt.state.rawValue)
+            if wifiTruncReadKey != key && !viaTunnel && characteristic.properties.contains(.read) {
+                wifiTruncReadKey = key
+                appendLog("RX WIFI_CTRL truncated (\(rawByteCount)B) -> issuing full Read")
+                peripheral.readValue(for: characteristic)
+                return
+            }
+        } else {
+            wifiTruncReadKey = 0xFFFF
+        }
+        let xport = viaTunnel ? "tunnel" : "7C4E0005"
+        DispatchQueue.main.async {
+            self.cameraSupportsWifiControl = true
+            self.wifiProbeState = .confirmed(transport: xport)
+            self.cameraWifiStatus = wifiSt
+        }
+        let stName: String
+        switch wifiSt.state {
+        case .off:      stName = "OFF"
+        case .starting: stName = "STARTING"
+        case .apReady:  stName = "AP_READY"
+        case .staReady: stName = "STA_READY"
+        case .error:    stName = "ERROR"
+        }
+        appendLog("RX WIFI_CTRL[\(xport)] \(stName) band=\(wifiSt.bandGHz)G ch=\(wifiSt.channel) ip=\(wifiSt.ipAddress.isEmpty ? "-" : wifiSt.ipAddress) ssid=\(wifiSt.ssid.isEmpty ? "-" : wifiSt.ssid) psk=\(wifiSt.psk.count)B seq=\(wifiSt.lastSeq)")
+        notifyWifiWaitersLocked(wifiSt)
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
@@ -1727,30 +1846,13 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         if characteristic.uuid == GeotagProtocol.wifiCtrlCharUUID {
             guard let data = characteristic.value,
                   let wifiSt = GeotagProtocol.decodeWifiStatus(data) else { return }
-            if wifiSt.isTruncated {
-                let key = (UInt16(wifiSt.lastSeq) << 8) | UInt16(wifiSt.state.rawValue)
-                if wifiTruncReadKey != key && characteristic.properties.contains(.read) {
-                    wifiTruncReadKey = key
-                    appendLog("RX WIFI_CTRL truncated (\(data.count)B) -> issuing full Read")
-                    peripheral.readValue(for: characteristic)
-                    return
-                }
-            } else {
-                wifiTruncReadKey = 0xFFFF
-            }
-            DispatchQueue.main.async {
-                self.cameraWifiStatus = wifiSt
-            }
-            let stName: String
-            switch wifiSt.state {
-            case .off:      stName = "OFF"
-            case .starting: stName = "STARTING"
-            case .apReady:  stName = "AP_READY"
-            case .staReady: stName = "STA_READY"
-            case .error:    stName = "ERROR"
-            }
-            appendLog("RX WIFI_CTRL \(stName) band=\(wifiSt.bandGHz)G ch=\(wifiSt.channel) ip=\(wifiSt.ipAddress.isEmpty ? "-" : wifiSt.ipAddress) ssid=\(wifiSt.ssid.isEmpty ? "-" : wifiSt.ssid) psk=\(wifiSt.psk.count)B seq=\(wifiSt.lastSeq)")
-            notifyWifiWaitersLocked(wifiSt)
+            handleDecodedWifiStatus(wifiSt, viaTunnel: false, rawByteCount: data.count, peripheral: peripheral, characteristic: characteristic)
+            return
+        }
+        if characteristic.uuid == GeotagProtocol.camStatusCharUUID,
+           let data = characteristic.value,
+           let tunneled = GeotagProtocol.decodeTunneledWifiStatus(data) {
+            handleDecodedWifiStatus(tunneled, viaTunnel: true, rawByteCount: data.count, peripheral: peripheral, characteristic: characteristic)
             return
         }
         guard characteristic.uuid == GeotagProtocol.camStatusCharUUID,

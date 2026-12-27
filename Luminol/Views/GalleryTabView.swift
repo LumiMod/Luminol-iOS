@@ -219,7 +219,7 @@ struct GalleryTabView: View {
                         }
                     }
                     Divider()
-                    if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl {
+                    if bleManager.phase.isConnected {
                         let isSTA = (bleManager.cameraWifiStatus?.state == .staReady)
                         Button(role: .destructive) {
                             isSelecting = false
@@ -340,7 +340,7 @@ struct GalleryTabView: View {
                 Button {
                     let isJoinFailed: Bool
                     if case .failed = bleManager.wifiJoinPhase { isJoinFailed = true } else { isJoinFailed = false }
-                    if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl &&
+                    if bleManager.phase.isConnected &&
                         store.discoveredCameras.isEmpty && !bleManager.wifiJoinPhase.isBusy && !isJoinFailed {
                         bleManager.enableCameraWifiAndConnect(band: 5)
                     } else {
@@ -373,7 +373,7 @@ struct GalleryTabView: View {
                             ))
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
-                        } else if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl {
+                        } else if bleManager.phase.isConnected {
                             Image(systemName: "antenna.radiowaves.left.and.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color.accentColor)
@@ -739,15 +739,38 @@ private struct ConnectCameraListView: View {
                 .padding(.vertical, 4)
             }
 
-            if bleManager.phase.isConnected && bleManager.cameraSupportsWifiControl {
-                Section(lang.t("Bluetooth One-Tap Connect", "蓝牙一键开启并连接")) {
-                    CameraWifiControlRows(
-                        bleManager: bleManager,
-                        galleryStore: store,
-                        lang: lang,
-                        showConnectedBanner: false
-                    )
+            Section(lang.t("Bluetooth One-Tap Connect", "蓝牙一键开启并连接")) {
+                if !bleManager.phase.isConnected {
+                    HStack(spacing: 10) {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(lang.t("Bluetooth Not Connected", "蓝牙未连接相机"))
+                                .font(.subheadline.weight(.medium))
+                            Text(lang.t(
+                                "Connect your camera in the Sync tab to wake 5 GHz Wi-Fi remotely.",
+                                "在「同步」页连上相机蓝牙后，即可在此一键开启 5G 热点并自动连接。"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if bleManager.savedCameraID != nil {
+                            Button(lang.t("Reconnect", "重连")) {
+                                bleManager.reconnectSavedCamera()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
+                CameraWifiControlRows(
+                    bleManager: bleManager,
+                    galleryStore: store,
+                    lang: lang,
+                    showConnectedBanner: false
+                )
             }
 
             Section(lang.t("Nearby Cameras", "附近的相机")) {
@@ -923,7 +946,7 @@ struct CameraWifiControlRows: View {
                 .font(.body.weight(isConnectedOn5G ? .regular : .semibold))
             }
             .tint(isConnectedOn5G ? .green : .accentColor)
-            .disabled(isConnectedOn5G)
+            .disabled(!bleManager.phase.isConnected || isConnectedOn5G)
 
             Button {
                 bleManager.enableCameraWifiAndConnect(band: 2)
@@ -936,9 +959,9 @@ struct CameraWifiControlRows: View {
                 )
             }
             .tint(isConnectedOn2G ? .green : .accentColor)
-            .disabled(isConnectedOn2G)
+            .disabled(!bleManager.phase.isConnected || isConnectedOn2G)
 
-            if isWifiActive || galleryStore.connectionState.isConnected {
+            if bleManager.phase.isConnected && (isWifiActive || galleryStore.connectionState.isConnected) {
                 let isSTA = (status?.state == .staReady)
                 Button(role: .destructive) {
                     bleManager.stopCameraWifiOverBLE()

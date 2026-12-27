@@ -55,10 +55,7 @@ private struct SyncTabView: View {
         NavigationStack {
             List {
                 cameraStatusSection
-
-                if manager.phase.isConnected && manager.cameraSupportsWifiControl {
-                    cameraWifiRemoteSection
-                }
+                cameraWifiRemoteSection
 
                 if manager.locationAuth != .authorizedAlways {
                     permissionBannerSection
@@ -172,9 +169,9 @@ private struct SyncTabView: View {
         let isWifiActive = (st?.state == .apReady || st?.state == .staReady || st?.state == .starting)
         return Section {
             HStack(spacing: 10) {
-                Image(systemName: isWifiActive ? "wifi" : "wifi.slash")
+                Image(systemName: isWifiActive ? "wifi" : (manager.phase.isConnected ? "antenna.radiowaves.left.and.right" : "wifi.slash"))
                     .font(.headline)
-                    .foregroundStyle(isWifiActive ? Color.green : Color.secondary)
+                    .foregroundStyle(isWifiActive ? Color.green : (manager.phase.isConnected ? Color.accentColor : Color.secondary))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(wifiStatusSummary(st))
                         .font(.subheadline.weight(.semibold))
@@ -186,18 +183,31 @@ private struct SyncTabView: View {
                         Text(st.ipAddress)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
+                    } else if manager.phase.isConnected && manager.wifiProbeState == .noResponse {
+                        Text(lang.t(
+                            "No reply from camera yet (ensure latest geotag.s5p is on SD)",
+                            "尚未收到相机握手回复（请确认 SD 卡已更新最新 geotag.s5p）"
+                        ))
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    } else if manager.debugMode && manager.phase.isConnected {
+                        Text("BLE probe: \(manager.wifiProbeState.debugLabel)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                Button {
-                    manager.queryCameraWifiStatus()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
+                if manager.phase.isConnected {
+                    Button {
+                        manager.queryCameraWifiStatus()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(manager.wifiJoinPhase.isBusy)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(manager.wifiJoinPhase.isBusy)
             }
 
             CameraWifiControlRows(
@@ -217,21 +227,33 @@ private struct SyncTabView: View {
     }
 
     private func wifiStatusSummary(_ st: GeotagProtocol.CameraWifiStatus?) -> String {
-        guard let st else {
-            return lang.t("Wi-Fi Status: Ready", "相机 Wi-Fi 状态：就绪")
+        guard manager.phase.isConnected else {
+            return lang.t("Waiting for Bluetooth connection", "等待蓝牙连接相机")
         }
-        switch st.state {
-        case .off:
-            return lang.t("Camera Wi-Fi: Off", "相机 Wi-Fi：已关闭")
-        case .starting:
-            return lang.t("Camera Wi-Fi: Starting...", "相机 Wi-Fi：正在启动...")
-        case .apReady:
-            let b = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
-            return lang.t("Camera Hotspot Ready (\(b))", "相机 \(b) 热点已就绪")
-        case .staReady:
-            return lang.t("Camera Connected to LAN Wi-Fi", "相机已连接局域网 Wi-Fi")
-        case .error:
-            return lang.t("Camera Wi-Fi: Error", "相机 Wi-Fi：启动异常")
+        if let st {
+            switch st.state {
+            case .off:
+                return lang.t("Camera Wi-Fi: Off", "相机 Wi-Fi：已关闭")
+            case .starting:
+                return lang.t("Camera Wi-Fi: Starting...", "相机 Wi-Fi：正在启动...")
+            case .apReady:
+                let b = st.bandGHz == 2 ? "2.4 GHz" : "5 GHz"
+                return lang.t("Camera Hotspot Ready (\(b))", "相机 \(b) 热点已就绪")
+            case .staReady:
+                return lang.t("Camera Connected to LAN Wi-Fi", "相机已连接局域网 Wi-Fi")
+            case .error:
+                return lang.t("Camera Wi-Fi: Error", "相机 Wi-Fi：启动异常")
+            }
+        }
+        switch manager.wifiProbeState {
+        case .probing:
+            return lang.t("Checking camera Wi-Fi over Bluetooth...", "正在通过蓝牙确认相机 Wi-Fi 状态...")
+        case .noResponse:
+            return lang.t("Camera Wi-Fi: No Response", "相机 Wi-Fi：未响应")
+        case .confirmed:
+            return lang.t("Camera Wi-Fi: Ready", "相机 Wi-Fi：已就绪")
+        case .disconnected:
+            return lang.t("Waiting for Bluetooth connection", "等待蓝牙连接相机")
         }
     }
 
