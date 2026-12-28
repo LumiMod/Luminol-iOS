@@ -9,6 +9,8 @@ enum GalleryClientError: LocalizedError {
     case protocolError(String)
     case serverStatus(UInt8)
     case protectedOnCamera
+    case authRequired
+    case authLocked(Int)
     case cancelled
     case timeout
 
@@ -21,6 +23,8 @@ enum GalleryClientError: LocalizedError {
         case .socketIO(let e):         return t("Network connection interrupted (errno \(e))", "网络连接已中断（errno \(e)）")
         case .protocolError(let d):    return t("Unexpected response from camera (\(d))", "相机响应异常（\(d)）")
         case .protectedOnCamera:       return t("This photo is protected on the camera and cannot be deleted", "该照片已在相机中加锁保护，无法删除")
+        case .authRequired:            return t("Camera pairing key required", "需要输入相机配对密钥")
+        case .authLocked(let sec):     return t("Too many failed attempts. Retry in \(sec)s", "配对失败次数过多，请 \(sec) 秒后重试")
         case .serverStatus(let st):
             if st == GalleryProtocol.Status.busy.rawValue {
                 return t("Camera is busy, please try again", "相机正忙，请稍后重试")
@@ -67,7 +71,9 @@ final class GalleryClient: @unchecked Sendable {
     private var suppressUnexpectedDisconnect = false
     private var activeTransferToken: TransferCancelToken?
     private var activeXferID: UInt32 = 0
-    private var lastActiveXferID: UInt32 = 0
+    private var activeXferMaxID: UInt32 = 0
+    private var interruptedXferID: UInt32 = 0
+    private var interruptedXferMaxID: UInt32 = 0
 
     private var _onUnexpectedDisconnect: (@Sendable () -> Void)?
     /// Invoked on a background queue when an unexpected TCP drop or framing error forces disconnect.
@@ -147,7 +153,8 @@ final class GalleryClient: @unchecked Sendable {
     func connect(
         host: String,
         port: UInt16 = GalleryProtocol.defaultTCPPort,
-        preferHighSpeed: Bool = true
+        preferHighSpeed: Bool = true,
+        kAuth: Data? = nil
     ) async throws -> GalleryProtocol.HelloResponse {
         try await withCheckedThrowingContinuation { cont in
             ioQueue.async {
@@ -155,7 +162,8 @@ final class GalleryClient: @unchecked Sendable {
                     let info = try self.connectSync(
                         host: host,
                         port: port,
-                        preferHighSpeed: preferHighSpeed
+                        preferHighSpeed: preferHighSpeed,
+                        kAuth: kAuth
                     )
                     cont.resume(returning: info)
                 } catch {
@@ -177,20 +185,30 @@ final class GalleryClient: @unchecked Sendable {
     }
 
     /// Immediately aborts the currently active BUDP/TCP preview/download by cancelling
-    /// its token and firing 3x synthetic final SACKs (`base = 0xFFFFFFFF`) so DC-S5
-    /// releases its BUDP TX slot in < 2 ms!
+    /// its token and (ONLY if a transfer is actually active) firing 3x bounded synthetic
+    /// final SACKs (`base = 0xFFFFFFFF`) so DC-S5 releases its BUDP TX slot in < 2 ms
+    /// without ever poisoning future transfer IDs!
     func cancelActiveTransfer() {
         stateLock.lock()
         let tok = activeTransferToken
-        tok?.cancel()
-        let xid = activeXferID != 0 ? activeXferID : lastActiveXferID
+        let xid = activeXferID
+        let maxId = activeXferMaxID
+        guard tok != nil || xid != 0 else {
+            stateLock.unlock()
+            return
+        }
+        if xid != 0 {
+            interruptedXferID = xid
+            interruptedXferMaxID = maxId
+        }
         let b = _budp
         let camPort = _helloInfo?.cameraBUDPPort ?? 0
         let h = _host
         stateLock.unlock()
 
+        tok?.cancel()
         if let b, camPort != 0, !h.isEmpty {
-            b.cancelActive(xferID: xid, cameraHost: h, cameraBUDPPort: camPort)
+            b.cancelActive(xferID: xid, maxXferID: maxId, cameraHost: h, cameraBUDPPort: camPort)
         }
     }
 
@@ -198,14 +216,19 @@ final class GalleryClient: @unchecked Sendable {
         token.cancel()
         stateLock.lock()
         let isActive = (activeTransferToken === token)
-        let xid = activeXferID != 0 ? activeXferID : lastActiveXferID
+        let xid = activeXferID
+        let maxId = activeXferMaxID
+        if isActive && xid != 0 {
+            interruptedXferID = xid
+            interruptedXferMaxID = maxId
+        }
         let b = _budp
         let camPort = _helloInfo?.cameraBUDPPort ?? 0
         let h = _host
         stateLock.unlock()
 
         if isActive, let b, camPort != 0, !h.isEmpty {
-            b.cancelActive(xferID: xid, cameraHost: h, cameraBUDPPort: camPort)
+            b.cancelActive(xferID: xid, maxXferID: maxId, cameraHost: h, cameraBUDPPort: camPort)
         }
     }
 
@@ -221,14 +244,19 @@ final class GalleryClient: @unchecked Sendable {
         if _tcpFD >= 0 {
             _ = Darwin.shutdown(_tcpFD, SHUT_RDWR)
         }
-        let xid = activeXferID != 0 ? activeXferID : lastActiveXferID
+        let xid = activeXferID
+        let maxId = activeXferMaxID
+        if xid != 0 {
+            interruptedXferID = xid
+            interruptedXferMaxID = maxId
+        }
         let b = _budp
         let camPort = _helloInfo?.cameraBUDPPort ?? 0
         let h = _host
         stateLock.unlock()
 
-        if let b, camPort != 0, !h.isEmpty {
-            b.cancelActive(xferID: xid, cameraHost: h, cameraBUDPPort: camPort)
+        if xid != 0, let b, camPort != 0, !h.isEmpty {
+            b.cancelActive(xferID: xid, maxXferID: maxId, cameraHost: h, cameraBUDPPort: camPort)
         }
         ioQueue.async {
             self.disconnectSync(notifyUnexpected: notifyUnexpected)
@@ -345,11 +373,6 @@ final class GalleryClient: @unchecked Sendable {
                         cont.resume(returning: (unpacked, speed))
                     } catch {
                         if sentToServer {
-                            let snap = self.snapshotConnection()
-                            let xid = self.currentActiveOrLastXferID()
-                            if xid != 0, let b = snap.budp, let hp = snap.hello?.cameraBUDPPort, hp != 0, !snap.host.isEmpty {
-                                b.sendCancelSACKs(xferID: xid, cameraHost: snap.host, cameraBUDPPort: hp)
-                            }
                             try? self.sendCancelFrameSync(reqID: reqID)
                         }
                         self.handleFatalIfNeeded(error)
@@ -576,14 +599,22 @@ final class GalleryClient: @unchecked Sendable {
         var sentToServer = false
         var completed = false
 
+        var activeRangeStart: UInt32 = 0
+        var activeRangeMax: UInt32 = 0
+
         // Always unwind any armed or mid-wait transfer on camera if we leave before completion.
         defer {
-            let xid = currentActiveOrLastXferID()
+            let cur = currentActiveXfer()
             setActiveXfer(0)
             if sentToServer && !completed {
-                let snap = snapshotConnection()
-                if xid != 0, let b = snap.budp, let hp = snap.hello?.cameraBUDPPort, hp != 0, !snap.host.isEmpty {
-                    b.sendCancelSACKs(xferID: xid, cameraHost: snap.host, cameraBUDPPort: hp)
+                let xid = cur.xid != 0 ? cur.xid : activeRangeStart
+                let maxId = cur.xid != 0 ? cur.maxID : activeRangeMax
+                if xid != 0 {
+                    recordInterruptedXfer(xid: xid, maxID: maxId)
+                    let snap = snapshotConnection()
+                    if let b = snap.budp, let hp = snap.hello?.cameraBUDPPort, hp != 0, !snap.host.isEmpty {
+                        b.sendCancelSACKs(xferID: xid, maxXferID: maxId, cameraHost: snap.host, cameraBUDPPort: hp)
+                    }
                 }
                 try? sendCancelFrameSync(reqID: reqID)
             }
@@ -613,9 +644,9 @@ final class GalleryClient: @unchecked Sendable {
                    CFAbsoluteTimeGetCurrent() < preemptDeadline {
                     try? sendCancelFrameSync(reqID: reqID)
                     let snap = snapshotConnection()
-                    let staleXid = currentActiveOrLastXferID()
-                    if let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0, !snap.host.isEmpty {
-                        b.sendCancelSACKs(xferID: staleXid, cameraHost: snap.host, cameraBUDPPort: camPort)
+                    let stale = currentInterruptedXfer()
+                    if stale.xid != 0, let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0, !snap.host.isEmpty {
+                        b.sendCancelSACKs(xferID: stale.xid, maxXferID: stale.maxID, cameraHost: snap.host, cameraBUDPPort: camPort)
                     }
                     try sleepCancelable(milliseconds: backoffMs, token: token, sinceConn: startConnEpoch)
                     backoffMs = min(50, backoffMs + 10)
@@ -640,7 +671,9 @@ final class GalleryClient: @unchecked Sendable {
         let snap = snapshotConnection()
         snap.budp?.drainStale()
         snap.budp?.resetCancel()
-        setActiveXfer(meta.baseXferID)
+        activeRangeStart = meta.baseXferID
+        activeRangeMax = meta.baseXferID &+ UInt32(max(1, Int(meta.totalChunks))) &- 1
+        setActiveXfer(activeRangeStart, maxID: activeRangeMax)
         try checkNotCancelled(token: token, sinceConn: startConnEpoch)
 
         try sendFrameSync(
@@ -657,7 +690,7 @@ final class GalleryClient: @unchecked Sendable {
             if totalWritten >= totalSize { break }
             try checkNotCancelled(token: token, sinceConn: startConnEpoch)
             let chunkXid = meta.baseXferID &+ UInt32(chunkIdx)
-            setActiveXfer(chunkXid)
+            setActiveXfer(chunkXid, maxID: activeRangeMax)
 
             let targetChunkLen = min(
                 Int(chunkIdx == 0 ? meta.firstChunkSize : meta.nextChunkSize),
@@ -688,6 +721,7 @@ final class GalleryClient: @unchecked Sendable {
         }
 
         completed = true
+        clearInterruptedXfer()
         guard totalSize == 0 || totalWritten == totalSize else {
             throw GalleryClientError.protocolError("Incomplete transfer (\(totalWritten)/\(totalSize) B)")
         }
@@ -695,10 +729,109 @@ final class GalleryClient: @unchecked Sendable {
         return ((Double(totalWritten) / 1_048_576.0) / totalElapsed, meta.assetKind, totalSize)
     }
 
+    private func recvExactRaw(fd: Int32, count: Int, timeoutSec: Double) throws -> Data {
+        var out = Data()
+        out.reserveCapacity(count)
+        let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
+        var tmp = [UInt8](repeating: 0, count: count)
+        while out.count < count {
+            let rem = deadline - CFAbsoluteTimeGetCurrent()
+            guard rem > 0 else { throw GalleryClientError.timeout }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, Int32(max(1.0, rem * 1000.0)))
+            if pr == 0 { throw GalleryClientError.timeout }
+            if pr < 0 {
+                if errno == EINTR { continue }
+                throw GalleryClientError.socketIO(errno)
+            }
+            if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                throw GalleryClientError.notConnected
+            }
+            let want = count - out.count
+            let nr = Darwin.recv(fd, &tmp, want, 0)
+            if nr == 0 { throw GalleryClientError.notConnected }
+            if nr < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { continue }
+                throw GalleryClientError.socketIO(errno)
+            }
+            out.append(contentsOf: tmp.prefix(nr))
+        }
+        return out
+    }
+
+    private func sendAllRaw(fd: Int32, data: Data) throws {
+        var sent = 0
+        let deadline = CFAbsoluteTimeGetCurrent() + 4.0
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            while sent < data.count {
+                let n = Darwin.send(fd, base + sent, data.count - sent, 0)
+                if n < 0 {
+                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                        let rem = deadline - CFAbsoluteTimeGetCurrent()
+                        guard rem > 0 else { throw GalleryClientError.timeout }
+                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        let pr = Darwin.poll(&pfd, 1, Int32(max(1.0, rem * 1000.0)))
+                        if pr == 0 { throw GalleryClientError.timeout }
+                        if pr < 0 {
+                            if errno == EINTR { continue }
+                            throw GalleryClientError.socketIO(errno)
+                        }
+                        if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                            throw GalleryClientError.notConnected
+                        }
+                        continue
+                    }
+                    throw GalleryClientError.socketIO(errno)
+                }
+                sent += n
+            }
+        }
+    }
+
+    private func performLATHHandshake(fd: Int32, kAuth: Data?) throws {
+        let chal = try recvExactRaw(fd: fd, count: 24, timeoutSec: 4.0)
+        guard chal[0] == UInt8(ascii: "L"), chal[1] == UInt8(ascii: "A"),
+              chal[2] == UInt8(ascii: "T"), chal[3] == UInt8(ascii: "H"),
+              chal[4] == 1, chal[5] == 0x01 else {
+            throw GalleryClientError.protocolError("Invalid LATH challenge")
+        }
+        guard let kAuth, kAuth.count == 32 else {
+            throw GalleryClientError.authRequired
+        }
+        let serverNonce = Data(chal[8..<24])
+        let clientNonce = CameraAuthStore.randomNonce16()
+        let proof = CameraAuthStore.computeProof(
+            kAuth: kAuth,
+            xportID: CameraAuthStore.xportTCP,
+            serverNonce: serverNonce,
+            clientNonce: clientNonce
+        )
+        var pkt = Data(capacity: 56)
+        pkt.append(contentsOf: [UInt8(ascii: "L"), UInt8(ascii: "A"), UInt8(ascii: "T"), UInt8(ascii: "H"), 1, 0x02, 0, 0])
+        pkt.append(clientNonce)
+        pkt.append(proof)
+        try sendAllRaw(fd: fd, data: pkt)
+
+        let ack = try recvExactRaw(fd: fd, count: 8, timeoutSec: 4.0)
+        guard ack[0] == UInt8(ascii: "L"), ack[1] == UInt8(ascii: "A"),
+              ack[2] == UInt8(ascii: "T"), ack[3] == UInt8(ascii: "H"),
+              ack[4] == 1 else {
+            throw GalleryClientError.protocolError("Invalid LATH ack")
+        }
+        let status = ack[5]
+        let retrySec = Int(UInt16(ack[6]) | (UInt16(ack[7]) << 8))
+        if status == 0x00 { return }
+        if status == 0x03 { throw GalleryClientError.authRequired }
+        if status == 0x04 { throw GalleryClientError.authLocked(retrySec) }
+        throw GalleryClientError.protocolError("Invalid LATH ack status \(status)")
+    }
+
     private func connectSync(
         host: String,
         port: UInt16,
-        preferHighSpeed: Bool
+        preferHighSpeed: Bool,
+        kAuth: Data?
     ) throws -> GalleryProtocol.HelloResponse {
         disconnectSync(notifyUnexpected: false)
         guard var addr = BUDPReceiver.makeAddr(host: host, port: port) else {
@@ -777,13 +910,18 @@ final class GalleryClient: @unchecked Sendable {
             localIP = 0
         }
 
-        let receiver = try BUDPReceiver(boundIfIndex: boundIf)
         stateLock.lock()
         _tcpFD = s
-        _budp = receiver
         _host = host
         _localIPv4 = localIP
         suppressUnexpectedDisconnect = false
+        stateLock.unlock()
+
+        try performLATHHandshake(fd: s, kAuth: kAuth)
+
+        let receiver = try BUDPReceiver(boundIfIndex: boundIf)
+        stateLock.lock()
+        _budp = receiver
         stateLock.unlock()
         rxBuffer.removeAll(keepingCapacity: true)
 
@@ -824,7 +962,9 @@ final class GalleryClient: @unchecked Sendable {
         _helloInfo = nil
         _localIPv4 = 0
         activeXferID = 0
-        lastActiveXferID = 0
+        activeXferMaxID = 0
+        interruptedXferID = 0
+        interruptedXferMaxID = 0
         if fdToClose >= 0 {
             Darwin.close(fdToClose)
         }
@@ -863,7 +1003,7 @@ final class GalleryClient: @unchecked Sendable {
         let snap = snapshotConnection()
         snap.budp?.drainStale()
         snap.budp?.resetCancel()
-        setActiveXfer(xferID)
+        setActiveXfer(xferID, maxID: xferID)
         defer { setActiveXfer(0) }
         try checkNotCancelled(token: token, sinceConn: startConnEpoch)
 
@@ -876,16 +1016,23 @@ final class GalleryClient: @unchecked Sendable {
         guard transport == .budp, let b = snap.budp, let camPort = snap.hello?.cameraBUDPPort, camPort != 0 else {
             throw GalleryClientError.protocolError("BUDP transport unavailable")
         }
-        let (data, stats) = try b.receiveBlock(
-            xferID: xferID,
-            expectedLen: totalBytes,
-            cameraHost: snap.host,
-            cameraBUDPPort: camPort,
-            timeoutSec: 8.0,
-            progressStepBytes: 64 * 1024,
-            onContiguous: { c in onProgress?(c, totalBytes) }
-        )
-        return (data, stats.speedMBps)
+        do {
+            let (data, stats) = try b.receiveBlock(
+                xferID: xferID,
+                expectedLen: totalBytes,
+                cameraHost: snap.host,
+                cameraBUDPPort: camPort,
+                timeoutSec: 8.0,
+                progressStepBytes: 64 * 1024,
+                onContiguous: { c in onProgress?(c, totalBytes) }
+            )
+            clearInterruptedXfer()
+            return (data, stats.speedMBps)
+        } catch {
+            recordInterruptedXfer(xid: xferID, maxID: xferID)
+            b.sendCancelSACKs(xferID: xferID, maxXferID: xferID, cameraHost: snap.host, cameraBUDPPort: camPort)
+            throw error
+        }
     }
 
     private func sendAndWaitResponse(
@@ -1018,18 +1165,38 @@ final class GalleryClient: @unchecked Sendable {
         return s
     }
 
-    private func setActiveXfer(_ xid: UInt32) {
+    private func setActiveXfer(_ xid: UInt32, maxID: UInt32 = 0) {
         stateLock.lock()
         activeXferID = xid
-        if xid != 0 {
-            lastActiveXferID = xid
-        }
+        activeXferMaxID = (xid == 0) ? 0 : (maxID >= xid ? maxID : xid)
         stateLock.unlock()
     }
 
-    private func currentActiveOrLastXferID() -> UInt32 {
+    private func currentActiveXfer() -> (xid: UInt32, maxID: UInt32) {
         stateLock.lock()
-        let v = activeXferID != 0 ? activeXferID : lastActiveXferID
+        let v = (activeXferID, activeXferMaxID)
+        stateLock.unlock()
+        return v
+    }
+
+    private func recordInterruptedXfer(xid: UInt32, maxID: UInt32) {
+        guard xid != 0 else { return }
+        stateLock.lock()
+        interruptedXferID = xid
+        interruptedXferMaxID = maxID >= xid ? maxID : xid
+        stateLock.unlock()
+    }
+
+    private func clearInterruptedXfer() {
+        stateLock.lock()
+        interruptedXferID = 0
+        interruptedXferMaxID = 0
+        stateLock.unlock()
+    }
+
+    private func currentInterruptedXfer() -> (xid: UInt32, maxID: UInt32) {
+        stateLock.lock()
+        let v = (interruptedXferID, interruptedXferMaxID)
         stateLock.unlock()
         return v
     }

@@ -1,6 +1,9 @@
 import Foundation
 import CoreBluetooth
 import CoreLocation
+import CryptoKit
+import Security
+import Combine
 
 /// Binary BLE GATT wire protocol shared with DC-S5 `plugins/geotag.c` & `s5_geo_core.h`.
 /// All packets fit inside a single 20-byte BLE 4.0 ATT PDU (zero L2CAP fragmentation).
@@ -11,8 +14,10 @@ enum GeotagProtocol {
     static let timeSyncCharUUID  = CBUUID(string: "7C4E0003-5A3B-4D9E-9F1A-6C8D2B4E0001")
     static let camStatusCharUUID = CBUUID(string: "7C4E0004-5A3B-4D9E-9F1A-6C8D2B4E0001")
     static let wifiCtrlCharUUID  = CBUUID(string: "7C4E0005-5A3B-4D9E-9F1A-6C8D2B4E0001")
+    static let authCharUUID      = CBUUID(string: "7C4E0006-5A3B-4D9E-9F1A-6C8D2B4E0001")
 
     static let wifiProtoVersion: UInt8 = 1
+    static let authProtoVersion: UInt8 = 1
 
     /// Unix timestamp for 1980-01-06 00:00:00 UTC (DC-S5 native GPS epoch base).
     static let gpsEpochUnixOffset: Int64 = 315_964_800
@@ -64,8 +69,53 @@ enum GeotagProtocol {
         case apReady  = 2
         case staReady = 3
         case error    = 4
+        case locked   = 5
 
         var isReady: Bool { self == .apReady || self == .staReady }
+    }
+
+    // MARK: - BLE Hardware Key Auth (7C4E0006)
+
+    enum AuthStatus: UInt8, Equatable {
+        case challenge = 0
+        case ok        = 1
+        case denied    = 2
+        case locked    = 3
+    }
+
+    struct CameraAuthChallenge: Equatable {
+        let protoVersion: UInt8
+        let status: AuthStatus
+        let retrySeconds: Int
+        let serverNonce: Data
+    }
+
+    /// Decode a 20-byte `BUS_CH_AUTH` (`7C4E0006`) read/notify payload.
+    static func decodeAuthStatus(_ data: Data) -> CameraAuthChallenge? {
+        guard data.count >= 20 else { return nil }
+        let base = data.startIndex
+        let proto = data[base]
+        guard proto == authProtoVersion,
+              let status = AuthStatus(rawValue: data[base + 1]) else { return nil }
+        let retry = Int(UInt16(data[base + 2]) | (UInt16(data[base + 3]) << 8))
+        let nonce = Data(data[(base + 4)..<(base + 20)])
+        return CameraAuthChallenge(
+            protoVersion: proto,
+            status: status,
+            retrySeconds: retry,
+            serverNonce: nonce
+        )
+    }
+
+    /// Encode a 50-byte `BUS_CH_AUTH` proof write payload.
+    static func encodeBLEAuthProof(clientNonce: Data, proof: Data) -> Data? {
+        guard clientNonce.count == 16, proof.count == 32 else { return nil }
+        var out = Data(capacity: 50)
+        out.append(authProtoVersion)
+        out.append(0x01)
+        out.append(clientNonce)
+        out.append(proof)
+        return out
     }
 
     struct CameraWifiFlags: OptionSet, Equatable {
@@ -282,5 +332,235 @@ enum GeotagProtocol {
     private static func appendLE<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var le = value.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+}
+
+/// Shared Stage-1 Hardware Pairing Key store & CryptoKit verifier for BLE (`7C4E0006`) and TCP (`LATH`).
+final class CameraAuthStore: ObservableObject {
+    static let shared = CameraAuthStore()
+
+    static let xportBLE: UInt8 = 1
+    static let xportTCP: UInt8 = 2
+    static let keyLength = 6
+    static let kdfRounds = 10_000
+    static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    private static let crockfordSet = Set(crockfordAlphabet)
+
+    private static let keychainService = "com.lumimod.luminol.camera-auth"
+    private static let lastAccount = "__last__"
+
+    enum PromptReason: Equatable {
+        case initial
+        case wrongKey
+        case locked(Int)
+    }
+
+    struct PromptRequest: Identifiable {
+        let id = UUID()
+        let cameraName: String
+        let reason: PromptReason
+        fileprivate let resume: (String?) -> Void
+
+        func submit(_ key: String) { resume(key) }
+        func cancel() { resume(nil) }
+    }
+
+    @Published var pendingPrompt: PromptRequest?
+    private var promptWaiters: [CheckedContinuation<String?, Never>] = []
+
+    private init() {}
+
+    static func normalizeKey(_ raw: String) -> String? {
+        var out = ""
+        out.reserveCapacity(keyLength)
+        for ch in raw.uppercased() {
+            if ch == " " || ch == "-" || ch == "\t" || ch == "\n" || ch == "\r" { continue }
+            let mapped: Character
+            switch ch {
+            case "O": mapped = "0"
+            case "I", "L": mapped = "1"
+            default: mapped = ch
+            }
+            guard crockfordSet.contains(mapped) else { return nil }
+            out.append(mapped)
+        }
+        return out.count == keyLength ? out : nil
+    }
+
+    static func deriveKAuth(key: String) -> Data? {
+        guard let norm = normalizeKey(key) else { return nil }
+        var initBuf: [UInt8] = [
+            UInt8(ascii: "L"), UInt8(ascii: "U"), UInt8(ascii: "M"), UInt8(ascii: "I"),
+            UInt8(ascii: "N"), UInt8(ascii: "O"), UInt8(ascii: "L"), UInt8(ascii: "-"),
+            UInt8(ascii: "K"), UInt8(ascii: "A"), UInt8(ascii: "U"), UInt8(ascii: "T"),
+            UInt8(ascii: "H"), UInt8(ascii: "1"), 0, 0
+        ]
+        initBuf.append(contentsOf: norm.utf8)
+
+        var step = [UInt8](repeating: 0, count: 36)
+        SHA256.hash(data: initBuf).withUnsafeBytes { raw in
+            for i in 0..<32 { step[i] = raw[i] }
+        }
+        for iter in UInt32(1)..<UInt32(kdfRounds) {
+            let le = iter.littleEndian
+            step[32] = UInt8(truncatingIfNeeded: le)
+            step[33] = UInt8(truncatingIfNeeded: le >> 8)
+            step[34] = UInt8(truncatingIfNeeded: le >> 16)
+            step[35] = UInt8(truncatingIfNeeded: le >> 24)
+            SHA256.hash(data: step).withUnsafeBytes { raw in
+                for i in 0..<32 { step[i] = raw[i] }
+            }
+        }
+        return Data(step[0..<32])
+    }
+
+    static func deriveKAuthAsync(key: String) async -> Data? {
+        await Task.detached(priority: .userInitiated) {
+            Self.deriveKAuth(key: key)
+        }.value
+    }
+
+    static func computeProof(kAuth: Data, xportID: UInt8, serverNonce: Data, clientNonce: Data) -> Data {
+        precondition(kAuth.count == 32 && serverNonce.count == 16 && clientNonce.count == 16)
+        var msg = Data(capacity: 40)
+        msg.append(contentsOf: [
+            UInt8(ascii: "L"), UInt8(ascii: "A"), UInt8(ascii: "T"), UInt8(ascii: "H"),
+            UInt8(ascii: "V"), UInt8(ascii: "1"), 0, xportID
+        ])
+        msg.append(serverNonce)
+        msg.append(clientNonce)
+        let mac = HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: kAuth))
+        return Data(mac)
+    }
+
+    static func randomNonce16() -> Data {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for i in bytes.indices {
+                bytes[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
+        return Data(bytes)
+    }
+
+    private func accountKey(_ cameraID: String?) -> String {
+        let trimmed = cameraID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? Self.lastAccount : trimmed
+    }
+
+    func loadKAuth(for cameraID: String?) -> Data? {
+        let primary = accountKey(cameraID)
+        if let d = keychainRead(account: primary) { return d }
+        if primary != Self.lastAccount {
+            return keychainRead(account: Self.lastAccount)
+        }
+        return nil
+    }
+
+    func saveKAuth(_ kAuth: Data, for cameraID: String?) {
+        guard kAuth.count == 32 else { return }
+        let primary = accountKey(cameraID)
+        keychainWrite(account: primary, data: kAuth)
+        if primary != Self.lastAccount {
+            keychainWrite(account: Self.lastAccount, data: kAuth)
+        }
+    }
+
+    func clearKAuth(for cameraID: String?) {
+        let primary = accountKey(cameraID)
+        keychainDelete(account: primary)
+        if primary != Self.lastAccount {
+            keychainDelete(account: Self.lastAccount)
+        }
+    }
+
+    private func keychainRead(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data, data.count == 32 else {
+            return nil
+        }
+        return data
+    }
+
+    private func keychainWrite(account: String, data: Data) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery.merge(attrs) { _, new in new }
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    private func keychainDelete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+    }
+
+    @MainActor
+    private func resolvePrompt(id: UUID, value: String?) {
+        guard pendingPrompt?.id == id else { return }
+        pendingPrompt = nil
+        let waiters = promptWaiters
+        promptWaiters.removeAll()
+        for w in waiters {
+            w.resume(returning: value)
+        }
+    }
+
+    @MainActor
+    func requestKey(cameraName: String, reason: PromptReason) async -> String? {
+        return await withCheckedContinuation { cont in
+            promptWaiters.append(cont)
+            if let existing = pendingPrompt {
+                let shouldUpgrade: Bool
+                switch (existing.reason, reason) {
+                case (_, .locked), (.initial, .wrongKey):
+                    shouldUpgrade = true
+                default:
+                    shouldUpgrade = false
+                }
+                if shouldUpgrade {
+                    var reqID = UUID()
+                    let req = PromptRequest(cameraName: cameraName, reason: reason) { [weak self] value in
+                        Task { @MainActor [weak self] in
+                            self?.resolvePrompt(id: reqID, value: value)
+                        }
+                    }
+                    reqID = req.id
+                    self.pendingPrompt = req
+                }
+                return
+            }
+            var reqID = UUID()
+            let req = PromptRequest(cameraName: cameraName, reason: reason) { [weak self] value in
+                Task { @MainActor [weak self] in
+                    self?.resolvePrompt(id: reqID, value: value)
+                }
+            }
+            reqID = req.id
+            self.pendingPrompt = req
+        }
     }
 }

@@ -4,6 +4,7 @@ import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
+    @ObservedObject private var authStore = CameraAuthStore.shared
 
     private var lang: AppLanguage { manager.appLanguage }
 
@@ -25,6 +26,115 @@ struct ContentView: View {
                 }
         }
         .environment(\.locale, lang.locale)
+        .sheet(item: $authStore.pendingPrompt) { prompt in
+            CameraPairingKeySheet(prompt: prompt, lang: lang)
+        }
+    }
+}
+
+private struct CameraPairingKeySheet: View {
+    let prompt: CameraAuthStore.PromptRequest
+    let lang: AppLanguage
+    @State private var input = ""
+    @FocusState private var isFieldFocused: Bool
+
+    private var normalized: String? {
+        CameraAuthStore.normalizeKey(input)
+    }
+
+    private var isLocked: Bool {
+        if case .locked = prompt.reason { return true }
+        return false
+    }
+
+    private var cleanedCount: Int {
+        input.filter { !($0 == " " || $0 == "-" || $0 == "\t" || $0 == "\n" || $0 == "\r") }.count
+    }
+
+    private var messageText: String {
+        switch prompt.reason {
+        case .initial:
+            return lang.t("Enter the 6-character Pairing Key shown on the camera menu (Network → Security → Pairing Key).",
+                          "请输入相机菜单（网络 → 安全 → 配对密钥）显示的 6 位配对密钥。")
+        case .wrongKey:
+            return lang.t("Pairing key rejected. Check the 6-character key on the camera menu (Network → Security → Pairing Key).",
+                          "配对密钥不正确，请在相机菜单（网络 → 安全 → 配对密钥）查看 6 位密钥。")
+        case .locked(let sec):
+            return lang.t("Too many failed attempts. Please wait \(sec)s before trying again.",
+                          "配对失败次数过多，请等待 \(sec) 秒后重试。")
+        }
+    }
+
+    private var isWarning: Bool {
+        switch prompt.reason {
+        case .initial: return false
+        case .wrongKey, .locked: return true
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(messageText)
+                        .font(.subheadline)
+                        .foregroundStyle(isWarning ? .red : .secondary)
+
+                    if !isLocked {
+                        TextField("XXXXXX", text: $input)
+                            .font(.title2.monospaced().bold())
+                            .keyboardType(.asciiCapable)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.center)
+                            .focused($isFieldFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                if let norm = normalized { prompt.submit(norm) }
+                            }
+
+                        if cleanedCount > 0 && normalized == nil {
+                            Text(
+                                cleanedCount == CameraAuthStore.keyLength
+                                    ? lang.t("Contains unsupported character (use 0-9, A-Z except I/L/O/U).",
+                                             "包含不支持的字符（请使用 0-9 及不含 U 的字母）。")
+                                    : lang.t("\(cleanedCount)/6 characters", "已输入 \(cleanedCount)/6 位")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text(prompt.cameraName)
+                }
+            }
+            .navigationTitle(lang.t("Pairing Key", "配对密钥"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(lang.t("Cancel", "取消")) {
+                        prompt.cancel()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(lang.t("Confirm", "确认")) {
+                        if let norm = normalized { prompt.submit(norm) }
+                    }
+                    .disabled(isLocked || normalized == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .onAppear {
+            if !isLocked { isFieldFocused = true }
+        }
+        .onChange(of: prompt.id) { _, _ in
+            input = ""
+            if !isLocked { isFieldFocused = true }
+        }
+        .onDisappear {
+            prompt.cancel()
+        }
     }
 }
 

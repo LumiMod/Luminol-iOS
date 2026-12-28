@@ -136,6 +136,7 @@ final class GalleryStore: ObservableObject {
     private var catalogGeneration: UInt64 = 0
     private var viewerGeneration: UInt64 = 0
     private var connectGeneration: UInt64 = 0
+    private var styleMetaRefreshedHashes: Set<String> = []
 
     // Byte-cost LRU order tracking for bounded RAM `thumbnails` (P2-13)
     private var thumbLRUOrder: [String] = []
@@ -178,6 +179,8 @@ final class GalleryStore: ObservableObject {
     private var fgObserver: NSObjectProtocol?
     private var isProbingLiveness = false
 
+    private var authLockedUntil: Date?
+    var isAuthLocked: Bool { authLockedUntil.map { $0 > Date() } ?? false }
     var isUserManuallyDisconnected: Bool { userManuallyDisconnected }
     var connectedHost: String? {
         if case .connected(let host, _, _, _) = connectionState { return host }
@@ -447,6 +450,7 @@ final class GalleryStore: ObservableObject {
         guard !connectionState.isConnected,
               !isConnecting,
               !userManuallyDisconnected,
+              !isAuthLocked,
               !BLEGeotagManager.shared.wifiJoinPhase.isBusy else { return }
         let curIPs = GalleryClient.currentWifiIPv4s()
         if isCameraAP {
@@ -630,6 +634,7 @@ final class GalleryStore: ObservableObject {
                 if !self.connectionState.isConnected,
                    !isConnecting,
                    !self.userManuallyDisconnected,
+                   !self.isAuthLocked,
                    !BLEGeotagManager.shared.wifiJoinPhase.isBusy {
                     let curIPs = GalleryClient.currentWifiIPv4s()
                     let bleWifi = BLEGeotagManager.shared.cameraWifiStatus
@@ -699,11 +704,55 @@ final class GalleryStore: ObservableObject {
         connectionState = .connecting(trimmed)
 
         do {
-            let info = try await client.connect(
-                host: trimmed,
-                port: port,
-                preferHighSpeed: preferHighSpeed
-            )
+            let camKey = BLEGeotagManager.shared.savedCameraName
+            var kAuth = CameraAuthStore.shared.loadKAuth(for: camKey)
+            var promptReason: CameraAuthStore.PromptReason = .initial
+            var info: GalleryProtocol.HelloResponse?
+
+            for attempt in 0..<3 {
+                do {
+                    info = try await client.connect(
+                        host: trimmed,
+                        port: port,
+                        preferHighSpeed: preferHighSpeed,
+                        kAuth: kAuth
+                    )
+                    if let saved = kAuth {
+                        CameraAuthStore.shared.saveKAuth(saved, for: camKey)
+                    }
+                    authLockedUntil = nil
+                    break
+                } catch GalleryClientError.authLocked(let sec) {
+                    guard connectGeneration == gen else { return false }
+                    authLockedUntil = Date().addingTimeInterval(TimeInterval(max(1, sec)))
+                    throw GalleryClientError.authLocked(sec)
+                } catch GalleryClientError.authRequired {
+                    guard connectGeneration == gen else { return false }
+                    if kAuth != nil {
+                        CameraAuthStore.shared.clearKAuth(for: camKey)
+                        kAuth = nil
+                        promptReason = .wrongKey
+                    }
+                    guard attempt < 2 else { throw GalleryClientError.authRequired }
+                    let displayName = camKey ?? trimmed
+                    guard let entered = await CameraAuthStore.shared.requestKey(
+                        cameraName: displayName,
+                        reason: promptReason
+                    ) else {
+                        // User cancelled: stop auto-discovery from spamming the prompt sheet.
+                        userManuallyDisconnected = true
+                        connectionState = .disconnected
+                        return false
+                    }
+                    guard connectGeneration == gen else { return false }
+                    guard let derived = await CameraAuthStore.deriveKAuthAsync(key: entered) else {
+                        throw GalleryClientError.authRequired
+                    }
+                    kAuth = derived
+                    promptReason = .wrongKey
+                }
+            }
+            guard let info else { throw GalleryClientError.authRequired }
             // Serial ioQueue guarantees any newer connect/disconnect already owns or closed `client`.
             guard connectGeneration == gen else { return false }
             let resolvedModel = info.model.isEmpty ? "LUMIX DC-S5" : info.model
@@ -717,6 +766,7 @@ final class GalleryStore: ObservableObject {
             isTogglingStandby = false
             lastSeenChangeSeq = nil
             emptyLiveRecheckRemaining = 0
+            styleMetaRefreshedHashes.removeAll()
             connectionState = .connected(
                 host: trimmed,
                 model: resolvedModel,
@@ -1308,11 +1358,11 @@ final class GalleryStore: ObservableObject {
                 }
             }
 
-            // Fill metadata from camera only after the current photo finishes (or hits cache) if JPG EXIF didn't populate it.
-            if metadataByKey[hash] == nil,
-               !Task.isCancelled, viewerGeneration == gen,
+            // Fill metadata (or backfill software/imageDescription on stale cached rows)
+            // after the current photo finishes (or hits cache).
+            if !Task.isCancelled, viewerGeneration == gen,
                !isDownloading, !isDeletingFromCamera, !isPreparingShareFile {
-                await loadMetadataOrdered(for: asset)
+                await refreshMissingStyleMetadataIfNeeded(for: asset)
                 guard !Task.isCancelled, viewerGeneration == gen else { return }
             }
 
@@ -1574,18 +1624,64 @@ final class GalleryStore: ObservableObject {
         }
     }
 
-    private func loadMetadataOrdered(for asset: LibraryAsset) async {
+    func refreshMissingStyleMetadataIfNeeded(for asset: LibraryAsset) async {
+        guard !asset.mediaType.isVideo else { return }
         let h = asset.assetHash
-        if metadataByKey[h] != nil { return }
+        if metadataByKey[h] == nil {
+            let cachedMeta: PhotoExifMetadata? = await Task.detached(priority: .userInitiated) {
+                LibraryDatabase.shared.loadExif(assetHash: h)
+            }.value
+            if let cachedMeta {
+                metadataByKey[h] = cachedMeta
+            }
+        }
+        let targetVer = PhotoExifMetadata.currentSchemaVersion
+        guard (metadataByKey[h]?.effectiveSchemaVersion ?? 0) < targetVer,
+              !styleMetaRefreshedHashes.contains(h) else { return }
 
-        let cachedMeta: PhotoExifMetadata? = await Task.detached(priority: .userInitiated) {
-            LibraryDatabase.shared.loadExif(assetHash: h)
+        let objID = liveRef(for: h)?.objID ?? metadataByKey[h]?.objID ?? 0
+        let vaultRel = asset.vaultRelPath
+        let phID = asset.phAssetLocalID
+        let localExif: PhotoExifMetadata? = await Task.detached(priority: .userInitiated) {
+            if let memJPEG = GalleryImageCache.shared.inMemoryJPEG(for: h),
+               let ex = GalleryImageCache.extractExifFromImageData(memJPEG, objID: objID) {
+                return ex
+            }
+            if let rel = vaultRel, LocalMediaVault.shared.vaultOriginalExists(relPath: rel) {
+                let url = LocalMediaVault.shared.vaultOriginalURL(relPath: rel)
+                if let ex = GalleryImageCache.extractExif(fromFileURL: url, objID: objID) {
+                    return ex
+                }
+            }
+            return nil
         }.value
-        if let cachedMeta {
-            metadataByKey[h] = cachedMeta
+
+        if let localExif {
+            let merged = metadataByKey[h]?.merged(with: localExif) ?? localExif
+            metadataByKey[h] = merged
+            db.upsertAssetMetadata(assetHash: h, exif: merged)
+            if merged.effectiveSchemaVersion >= targetVer {
+                return
+            }
+        }
+
+        if let phID,
+           let phExif = await vault.extractExifFromPhotos(localIdentifier: phID, objID: objID) {
+            let merged = metadataByKey[h]?.merged(with: phExif) ?? phExif
+            metadataByKey[h] = merged
+            db.upsertAssetMetadata(assetHash: h, exif: merged)
+            if merged.effectiveSchemaVersion >= targetVer {
+                return
+            }
+        }
+
+        guard client.isConnected,
+              let ref = liveRef(for: h),
+              !isDownloading, !isDeletingFromCamera, !isPreparingShareFile else {
+            styleMetaRefreshedHashes.insert(h)
             return
         }
-        guard client.isConnected, let ref = liveRef(for: h) else { return }
+        styleMetaRefreshedHashes.insert(h)
         do {
             let meta = try await client.fetchMetadata(objID: ref.objID)
             let merged = metadataByKey[h]?.merged(with: meta) ?? meta

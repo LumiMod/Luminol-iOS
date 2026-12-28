@@ -138,8 +138,159 @@ enum GallerySlotFilter: Int, CaseIterable, Identifiable {
     }
 }
 
+struct LuminolPhotoStyle: Equatable {
+    struct FilmSimulation: Equatable {
+        let recipe: String?
+        let film: String
+        let printPaper: String?
+        let details: String?
+
+        init(recipe: String?, film: String, printPaper: String? = nil, details: String? = nil) {
+            self.recipe = recipe
+            self.film = film
+            self.printPaper = printPaper
+            self.details = details
+        }
+    }
+
+    struct LUTEffect: Equatable {
+        let name: String
+        let strengthPercent: Int?
+    }
+
+    let filmSimulation: FilmSimulation?
+    let lut: LUTEffect?
+    let hdrGainMap: String?
+    let hasTimeStamp: Bool
+
+    /// Parses Luminol Core `s5_photo.c` EXIF Software (0x0131) and `spktr.c` ImageDescription (0x010E):
+    ///   - 0x0131: "Ver.2.9 | SPK:[Recipe] Film / LUT Name (50%) | TimeStamp / HDR-GM +3.0EV"
+    ///   - 0x010E: "SpektraFilm | [Recipe] Film -> PrintPaper | CS:V-Log | ..."
+    /// Returns `nil` for stock firmware ("Ver.2.9") or non-Luminol editors (e.g. Adobe Lightroom).
+    static func parse(software: String?, imageDescription: String? = nil) -> LuminolPhotoStyle? {
+        var filmSim: FilmSimulation? = nil
+        var lutEffect: LUTEffect? = nil
+        var hdrGM: String? = nil
+        var hasStamp = false
+
+        if let raw = software?.trimmingCharacters(in: .whitespacesAndNewlines),
+           raw.hasPrefix("Ver."),
+           let pipeIdx = raw.firstIndex(of: "|") {
+            let afterPipe = raw[raw.index(after: pipeIdx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !afterPipe.isEmpty {
+                let tokens = afterPipe
+                    .components(separatedBy: " / ")
+                    .flatMap { $0.components(separatedBy: " | ") }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+
+                for token in tokens {
+                    if token.hasPrefix("SPK:") {
+                        let rest = String(token.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let (recipe, film) = splitRecipeAndName(rest)
+                        if !film.isEmpty || recipe != nil {
+                            filmSim = FilmSimulation(recipe: recipe, film: film)
+                        }
+                    } else if token.hasPrefix("HDR-GM") {
+                        let rest = String(token.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        hdrGM = rest.isEmpty ? "HDR-GM" : rest
+                    } else if token.caseInsensitiveCompare("TimeStamp") == .orderedSame {
+                        hasStamp = true
+                    } else if lutEffect == nil {
+                        var lutName = token
+                        var strength: Int? = nil
+                        if token.hasSuffix("%)"), let openRange = token.range(of: " (", options: .backwards) {
+                            let numStart = openRange.upperBound
+                            let numEnd = token.index(token.endIndex, offsetBy: -2)
+                            if numStart < numEnd {
+                                let digits = String(token[numStart..<numEnd])
+                                if !digits.isEmpty && digits.allSatisfy({ $0.isNumber }),
+                                   let pct = Int(digits), (1...100).contains(pct) {
+                                    let prefix = String(token[..<openRange.lowerBound])
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !prefix.isEmpty {
+                                        lutName = prefix
+                                        strength = pct
+                                    }
+                                }
+                            }
+                        }
+                        lutEffect = LUTEffect(name: lutName, strengthPercent: strength)
+                    }
+                }
+            }
+        }
+
+        if let desc = imageDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
+           desc.hasPrefix("SpektraFilm | ") {
+            let body = String(desc.dropFirst("SpektraFilm | ".count))
+            let parts = body
+                .components(separatedBy: " | ")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if let head = parts.first {
+                let (descRecipe, filmAndPrint) = splitRecipeAndName(head)
+                let descFilm: String
+                let descPrint: String?
+                if let arrowRange = filmAndPrint.range(of: " -> ") {
+                    descFilm = String(filmAndPrint[..<arrowRange.lowerBound])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let paper = String(filmAndPrint[arrowRange.upperBound...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    descPrint = paper.isEmpty ? nil : paper
+                } else if filmAndPrint.hasSuffix(" (Scan)") {
+                    descFilm = String(filmAndPrint.dropLast(" (Scan)".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    descPrint = "Scan"
+                } else {
+                    descFilm = filmAndPrint
+                    descPrint = nil
+                }
+                let detailsText = parts.dropFirst().joined(separator: " · ")
+                let details = detailsText.isEmpty ? nil : detailsText
+                let mergedRecipe = descRecipe ?? filmSim?.recipe
+                let mergedFilm = !descFilm.isEmpty ? descFilm : (filmSim?.film ?? "")
+                if !mergedFilm.isEmpty || mergedRecipe != nil || descPrint != nil || details != nil {
+                    filmSim = FilmSimulation(
+                        recipe: mergedRecipe,
+                        film: mergedFilm,
+                        printPaper: descPrint,
+                        details: details
+                    )
+                }
+            }
+        }
+
+        guard filmSim != nil || lutEffect != nil || hdrGM != nil || hasStamp else {
+            return nil
+        }
+        return LuminolPhotoStyle(
+            filmSimulation: filmSim,
+            lut: lutEffect,
+            hdrGainMap: hdrGM,
+            hasTimeStamp: hasStamp
+        )
+    }
+
+    private static func splitRecipeAndName(_ raw: String) -> (recipe: String?, name: String) {
+        if raw.hasPrefix("["), let closeIdx = raw.firstIndex(of: "]") {
+            let r = raw[raw.index(after: raw.startIndex)..<closeIdx]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = raw[raw.index(after: closeIdx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (r.isEmpty ? nil : r, name)
+        }
+        return (nil, raw)
+    }
+}
+
 struct PhotoExifMetadata: Codable, Equatable {
+    /// Bump in lockstep with camera `GAL_EXIF_SCHEMA_VER` whenever EXIF parsing/fields change.
+    static let currentSchemaVersion: Int = 2
+
     let objID: UInt32
+    var schemaVersion: Int?
     var width: Int?
     var height: Int?
     var orientation: Int
@@ -159,6 +310,8 @@ struct PhotoExifMetadata: Codable, Equatable {
     var offsetTime: String?
     var cameraModel: String?
     var lensModel: String?
+    var software: String?
+    var imageDescription: String?
     var latitude: Double?
     var longitude: Double?
     var altitudeMeters: Double?
@@ -166,6 +319,7 @@ struct PhotoExifMetadata: Codable, Equatable {
 
     init(
         objID: UInt32,
+        schemaVersion: Int? = nil,
         width: Int? = nil,
         height: Int? = nil,
         orientation: Int = 1,
@@ -185,11 +339,14 @@ struct PhotoExifMetadata: Codable, Equatable {
         offsetTime: String? = nil,
         cameraModel: String? = nil,
         lensModel: String? = nil,
+        software: String? = nil,
+        imageDescription: String? = nil,
         coordinate: CLLocationCoordinate2D? = nil,
         altitudeMeters: Double? = nil,
         hasEmbeddedPreview: Bool = false
     ) {
         self.objID = objID
+        self.schemaVersion = schemaVersion
         self.width = width
         self.height = height
         self.orientation = orientation
@@ -209,6 +366,8 @@ struct PhotoExifMetadata: Codable, Equatable {
         self.offsetTime = offsetTime
         self.cameraModel = cameraModel
         self.lensModel = lensModel
+        self.software = software
+        self.imageDescription = imageDescription
         self.latitude = coordinate?.latitude
         self.longitude = coordinate?.longitude
         self.altitudeMeters = altitudeMeters
@@ -220,7 +379,13 @@ struct PhotoExifMetadata: Codable, Equatable {
         return CLLocationCoordinate2D(latitude: lat, longitude: lon)
     }
 
+    var effectiveSchemaVersion: Int { schemaVersion ?? 0 }
+
     var hasGPS: Bool { coordinate != nil }
+
+    var luminolStyle: LuminolPhotoStyle? {
+        LuminolPhotoStyle.parse(software: software, imageDescription: imageDescription)
+    }
 
     var shutterText: String? {
         guard let n = exposureNum, let d = exposureDen, d > 0, n > 0 else { return nil }
@@ -327,6 +492,9 @@ struct PhotoExifMetadata: Codable, Equatable {
     /// Merge richer iOS ImageIO metadata into camera-parsed EXIF without losing existing fields.
     func merged(with other: PhotoExifMetadata) -> PhotoExifMetadata {
         var m = self
+        let otherIsNewer = other.effectiveSchemaVersion > m.effectiveSchemaVersion
+        let mergedVer = max(m.effectiveSchemaVersion, other.effectiveSchemaVersion)
+        m.schemaVersion = mergedVer > 0 ? mergedVer : nil
         if m.width == nil { m.width = other.width }
         if m.height == nil { m.height = other.height }
         if m.exposureNum == nil { m.exposureNum = other.exposureNum; m.exposureDen = other.exposureDen }
@@ -345,6 +513,12 @@ struct PhotoExifMetadata: Codable, Equatable {
         if m.offsetTime == nil { m.offsetTime = other.offsetTime }
         if m.cameraModel == nil { m.cameraModel = other.cameraModel }
         if m.lensModel == nil { m.lensModel = other.lensModel }
+        if m.software == nil || (otherIsNewer && other.software != nil) {
+            m.software = other.software
+        }
+        if m.imageDescription == nil || (otherIsNewer && other.imageDescription != nil) {
+            m.imageDescription = other.imageDescription
+        }
         if m.latitude == nil || m.longitude == nil {
             m.latitude = other.latitude
             m.longitude = other.longitude
@@ -358,12 +532,7 @@ struct DiscoveredGalleryCamera: Identifiable, Equatable {
     var id: String { "\(host):\(tcpPort)" }
     let host: String
     let tcpPort: UInt16
-    let budpPort: UInt16
     let name: String
-    let sd1Count: Int
-    let sd2Count: Int
-    let budpReady: Bool
-    let highSpeed: Bool
 }
 
 enum GalleryConnectionState: Equatable {

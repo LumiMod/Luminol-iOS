@@ -169,6 +169,9 @@ struct PhotoViewerView: View {
                 PhotoInspectorSheet(item: liveItem, asset: a, metadata: currentMeta, lang: lang)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .task(id: a.assetHash) {
+                        await store.refreshMissingStyleMetadataIfNeeded(for: a)
+                    }
             }
         }
         .sheet(isPresented: $showAddToCollection) {

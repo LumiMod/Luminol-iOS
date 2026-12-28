@@ -174,6 +174,16 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private var camStatusChar: CBCharacteristic?
     private var servicesReadyForPeripheralID: UUID?
     private var wifiCtrlChar: CBCharacteristic?
+    private var authChar: CBCharacteristic?
+    private var isBLEAuthed: Bool = false
+    private var bleAuthPromptInFlight: Bool = false
+    private var bleAuthUserCancelled: Bool = false
+    private var bleAuthLockedUntil: Date?
+    private var latestAuthNonce: Data?
+    private var authProofInFlightNonce: Data?
+    private var stagedKAuth: Data?
+    private var pendingKAuth: Data?
+    private var authTask: Task<Void, Never>?
     private var wifiCmdSeq: UInt8 = 0
     private var wifiTruncReadKey: UInt16 = 0xFFFF
     private var wifiWaiters: [UUID: (predicate: (GeotagProtocol.CameraWifiStatus) -> Bool, resume: (GeotagProtocol.CameraWifiStatus?) -> Void)] = [:]
@@ -409,6 +419,12 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         phase = .unpaired
         UserDefaults.standard.removeObject(forKey: Self.kSavedCameraID)
         UserDefaults.standard.removeObject(forKey: Self.kSavedCameraName)
+        if let name = savedCameraName {
+            CameraAuthStore.shared.clearKAuth(for: name)
+        }
+        stagedKAuth = nil
+        bleAuthUserCancelled = false
+        bleAuthLockedUntil = nil
         appendLog("Forgot saved camera")
     }
 
@@ -465,7 +481,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         flags: GeotagProtocol.WifiControlCmdFlags,
         seqOverride: UInt8? = nil
     ) -> UInt8? {
-        guard let p = activePeripheral, p.state == .connected, let ch = wifiCtrlChar else {
+        guard isBLEAuthed, let p = activePeripheral, p.state == .connected, let ch = wifiCtrlChar else {
             return nil
         }
         let seq: UInt8
@@ -489,12 +505,18 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     func handleAppWillEnterForeground() {
         if let p = activePeripheral, p.state == .connected {
             p.readRSSI()
-            if let wc = wifiCtrlChar {
-                p.readValue(for: wc)
+            if isBLEAuthed {
+                if let wc = wifiCtrlChar {
+                    p.readValue(for: wc)
+                }
+            } else if let nonce = latestAuthNonce, !bleAuthUserCancelled,
+                      !(bleAuthLockedUntil.map { $0 > Date() } ?? false) {
+                promptAndSendBLEAuth(serverNonce: nonce, reason: .initial)
             }
         } else if centralManager.state == .poweredOn,
                   autoReconnect,
                   savedCameraID != nil,
+                  !(bleAuthLockedUntil.map { $0 > Date() } ?? false),
                   activePeripheral?.state != .connecting {
             armPendingReconnect(allowFallbackScan: true)
         }
@@ -837,6 +859,10 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 connected = true
                 break
             }
+            let stopRetry = await MainActor.run {
+                GalleryStore.shared.isUserManuallyDisconnected || GalleryStore.shared.isAuthLocked
+            }
+            if stopRetry { break }
             if case .failed(let reason) = await MainActor.run(body: { GalleryStore.shared.connectionState }) {
                 appendLog("Gallery connect attempt \(attempt)/4 to \(host):\(port) failed: \(reason)")
             }
@@ -1000,6 +1026,11 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         timeSyncChar = nil
         camStatusChar = nil
         wifiCtrlChar = nil
+        authChar = nil
+        isBLEAuthed = false
+        latestAuthNonce = nil
+        authProofInFlightNonce = nil
+        pendingKAuth = nil
         wifiTruncReadKey = 0xFFFF
         failAllWifiWaiters()
         updateCharFlags()
@@ -1139,6 +1170,10 @@ final class BLEGeotagManager: NSObject, ObservableObject {
 
     private func armPendingReconnect(allowFallbackScan: Bool = true, forceManual: Bool = false) {
         guard centralManager.state == .poweredOn else { return }
+        if !forceManual, let until = bleAuthLockedUntil, until > Date() {
+            appendLog("BLE auto-reconnect paused (auth locked)")
+            return
+        }
         guard let savedID = savedCameraID else {
             stopFallbackScanIfNeeded()
             if !phase.isConnected && phase != .scanning {
@@ -1228,7 +1263,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     }
 
     private func sendGPSFix(_ loc: CLLocation, reason: String) {
-        guard let p = activePeripheral, p.state == .connected, let ch = gpsFixChar else {
+        guard isBLEAuthed, let p = activePeripheral, p.state == .connected, let ch = gpsFixChar else {
             appendLog("TX GPS skipped (\(reason)): link/char not ready")
             return
         }
@@ -1264,8 +1299,8 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     }
 
     private func sendTimeSync(force: Bool, bypassAutoGate: Bool = false) {
-        guard autoClockSync || bypassAutoGate else { return }
-        guard let p = activePeripheral, p.state == .connected, let ch = timeSyncChar else { return }
+        guard isBLEAuthed, (autoClockSync || bypassAutoGate),
+              let p = activePeripheral, p.state == .connected, let ch = timeSyncChar else { return }
         let now = Date()
         if !force, let last = lastClockSyncDate, now.timeIntervalSince(last) < 3600 { return }
         let tz = TimeZone.autoupdatingCurrent
@@ -1397,7 +1432,8 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         let t = (timeSyncChar != nil) ? "T" : "-"
         let s = (camStatusChar != nil) ? "S" : "-"
         let w = (wifiCtrlChar != nil) ? "W" : "-"
-        gattCharsReady = "\(g)\(t)\(s)\(w)"
+        let a = (authChar != nil) ? (isBLEAuthed ? "A" : "a") : "-"
+        gattCharsReady = "\(g)\(t)\(s)\(w)\(a)"
     }
 
     private static func peripheralStateLabel(_ state: CBPeripheralState?) -> String {
@@ -1633,13 +1669,14 @@ extension BLEGeotagManager: CBPeripheralDelegate {
             armPendingReconnect()
             return
         }
-        appendLog("Service 7C4E0001 found -> discovering 4 chars")
+        appendLog("Service 7C4E0001 found -> discovering 5 chars")
         peripheral.discoverCharacteristics(
             [
                 GeotagProtocol.gpsFixCharUUID,
                 GeotagProtocol.timeSyncCharUUID,
                 GeotagProtocol.camStatusCharUUID,
-                GeotagProtocol.wifiCtrlCharUUID
+                GeotagProtocol.wifiCtrlCharUUID,
+                GeotagProtocol.authCharUUID
             ],
             for: svc
         )
@@ -1662,23 +1699,128 @@ extension BLEGeotagManager: CBPeripheralDelegate {
             case GeotagProtocol.camStatusCharUUID:
                 camStatusChar = ch
                 if ch.properties.contains(.notify) { peripheral.setNotifyValue(true, for: ch) }
-                if ch.properties.contains(.read) { peripheral.readValue(for: ch) }
             case GeotagProtocol.wifiCtrlCharUUID:
                 wifiCtrlChar = ch
                 if ch.properties.contains(.notify) { peripheral.setNotifyValue(true, for: ch) }
-                if ch.properties.contains(.read) { peripheral.readValue(for: ch) }
+            case GeotagProtocol.authCharUUID:
+                authChar = ch
+                if ch.properties.contains(.notify) {
+                    peripheral.setNotifyValue(true, for: ch)
+                } else if ch.properties.contains(.read) {
+                    peripheral.readValue(for: ch)
+                }
             default:
                 break
             }
         }
         updateCharFlags()
-        appendLog("Chars ready: GPS=\(gpsFixChar != nil) CLK=\(timeSyncChar != nil) STAT=\(camStatusChar != nil) WIFI=\(wifiCtrlChar != nil)")
-        if gpsFixChar != nil && timeSyncChar != nil {
-            onServicesReady()
-        } else {
-            appendLog("Missing required GATT chars -> disconnecting to retry")
+        appendLog("Chars ready: GPS=\(gpsFixChar != nil) CLK=\(timeSyncChar != nil) STAT=\(camStatusChar != nil) WIFI=\(wifiCtrlChar != nil) AUTH=\(authChar != nil)")
+        if authChar == nil {
+            // Fail-closed: never bypass Stage-1 auth if 7C4E0006 is absent.
+            appendLog("AUTH char 7C4E0006 missing — disconnecting (fail-closed)")
             centralManager.cancelPeripheralConnection(peripheral)
-            armPendingReconnect()
+        }
+    }
+
+    private func writeBLEAuthProof(kAuth: Data, serverNonce: Data) {
+        guard let p = activePeripheral, p.state == .connected, let ch = authChar else { return }
+        if authProofInFlightNonce == serverNonce { return }
+        let cnonce = CameraAuthStore.randomNonce16()
+        let proof = CameraAuthStore.computeProof(
+            kAuth: kAuth,
+            xportID: CameraAuthStore.xportBLE,
+            serverNonce: serverNonce,
+            clientNonce: cnonce
+        )
+        guard let pkt = GeotagProtocol.encodeBLEAuthProof(clientNonce: cnonce, proof: proof) else { return }
+        pendingKAuth = kAuth
+        authProofInFlightNonce = serverNonce
+        let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
+            ? .withResponse : .withoutResponse
+        p.writeValue(pkt, for: ch, type: writeType)
+        appendLog("TX AUTH proof (50B)")
+    }
+
+    private func promptAndSendBLEAuth(serverNonce: Data, reason: CameraAuthStore.PromptReason) {
+        guard !bleAuthPromptInFlight, !bleAuthUserCancelled else { return }
+        guard UIApplication.shared.applicationState == .active else {
+            appendLog("BLE auth prompt deferred (app backgrounded)")
+            return
+        }
+        bleAuthPromptInFlight = true
+        let camName = savedCameraName ?? activePeripheral?.name ?? "LUMIX DC-S5"
+        authTask = Task { @MainActor [weak self] in
+            defer { self?.bleAuthPromptInFlight = false }
+            let entered = await CameraAuthStore.shared.requestKey(cameraName: camName, reason: reason)
+            guard let self else { return }
+            if case .locked = reason { return }
+            guard let entered else {
+                self.bleAuthUserCancelled = true
+                self.stagedKAuth = nil
+                self.appendLog("BLE auth prompt cancelled")
+                return
+            }
+            guard let kAuth = await CameraAuthStore.deriveKAuthAsync(key: entered) else { return }
+            self.bleAuthUserCancelled = false
+            self.stagedKAuth = kAuth
+            if let p = self.activePeripheral, p.state == .connected, let curNonce = self.latestAuthNonce {
+                self.writeBLEAuthProof(kAuth: kAuth, serverNonce: curNonce)
+            } else {
+                // Camera dropped on idle timeout while typing; reconnect and send stagedKAuth against fresh nonce.
+                self.appendLog("BLE disconnected during entry — staged key for reconnect")
+                self.armPendingReconnect(allowFallbackScan: true)
+            }
+        }
+    }
+
+    private func handleAuthStatus(_ data: Data, peripheral: CBPeripheral) {
+        guard let st = GeotagProtocol.decodeAuthStatus(data) else { return }
+        let camKey = savedCameraName ?? peripheral.name
+        latestAuthNonce = st.serverNonce
+        switch st.status {
+        case .challenge:
+            appendLog("RX AUTH challenge")
+            bleAuthLockedUntil = nil
+            if let staged = stagedKAuth {
+                writeBLEAuthProof(kAuth: staged, serverNonce: st.serverNonce)
+            } else if let kAuth = CameraAuthStore.shared.loadKAuth(for: camKey) {
+                writeBLEAuthProof(kAuth: kAuth, serverNonce: st.serverNonce)
+            } else {
+                promptAndSendBLEAuth(serverNonce: st.serverNonce, reason: .initial)
+            }
+        case .ok:
+            authProofInFlightNonce = nil
+            stagedKAuth = nil
+            bleAuthUserCancelled = false
+            bleAuthLockedUntil = nil
+            if let k = pendingKAuth {
+                CameraAuthStore.shared.saveKAuth(k, for: camKey)
+                pendingKAuth = nil
+            }
+            guard !isBLEAuthed else { return }
+            isBLEAuthed = true
+            updateCharFlags()
+            appendLog("RX AUTH OK")
+            if let sc = camStatusChar, sc.properties.contains(.read) { peripheral.readValue(for: sc) }
+            if let wc = wifiCtrlChar, wc.properties.contains(.read) { peripheral.readValue(for: wc) }
+            if gpsFixChar != nil && timeSyncChar != nil {
+                onServicesReady()
+            }
+            _ = writeWifiCommand(op: .query, flags: [])
+        case .denied:
+            appendLog("RX AUTH DENIED")
+            authProofInFlightNonce = nil
+            pendingKAuth = nil
+            stagedKAuth = nil
+            CameraAuthStore.shared.clearKAuth(for: camKey)
+            promptAndSendBLEAuth(serverNonce: st.serverNonce, reason: .wrongKey)
+        case .locked:
+            appendLog("RX AUTH LOCKED retry=\(st.retrySeconds)s")
+            authProofInFlightNonce = nil
+            pendingKAuth = nil
+            stagedKAuth = nil
+            bleAuthLockedUntil = Date().addingTimeInterval(TimeInterval(max(1, st.retrySeconds)))
+            promptAndSendBLEAuth(serverNonce: st.serverNonce, reason: .locked(st.retrySeconds))
         }
     }
 
@@ -1688,12 +1830,18 @@ extension BLEGeotagManager: CBPeripheralDelegate {
             appendLog("Notify subscribe error: \(error.localizedDescription)")
             return
         }
-        if characteristic.uuid == GeotagProtocol.camStatusCharUUID {
+        if characteristic.uuid == GeotagProtocol.authCharUUID && characteristic.isNotifying {
+            if characteristic.properties.contains(.read) {
+                peripheral.readValue(for: characteristic)
+            }
+        } else if characteristic.uuid == GeotagProtocol.camStatusCharUUID {
             isNotifySubscribed = characteristic.isNotifying
             appendLog("CAM_STATUS notify -> \(characteristic.isNotifying ? "ON" : "OFF")")
         } else if characteristic.uuid == GeotagProtocol.wifiCtrlCharUUID && characteristic.isNotifying {
             // Refresh AP status once notifications are active (avoids cold read staying on ST_OFF).
-            _ = writeWifiCommand(op: .query, flags: [])
+            if isBLEAuthed {
+                _ = writeWifiCommand(op: .query, flags: [])
+            }
         }
     }
 
@@ -1778,7 +1926,7 @@ extension BLEGeotagManager: CBPeripheralDelegate {
                         self.startRejoinExistingHotspot(status: wifiSt)
                     }
                 }
-            case .starting, .error:
+            case .starting, .error, .locked:
                 break
             }
         }
@@ -1790,6 +1938,7 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         case .apReady:  stName = "AP_READY"
         case .staReady: stName = "STA_READY"
         case .error:    stName = "ERROR"
+        case .locked:   stName = "LOCKED"
         }
         appendLog("RX WIFI_CTRL \(stName) band=\(wifiSt.bandGHz)G ch=\(wifiSt.channel) ip=\(wifiSt.ipAddress.isEmpty ? "-" : wifiSt.ipAddress) ssid=\(wifiSt.ssid.isEmpty ? "-" : wifiSt.ssid) psk=\(wifiSt.psk.count)B seq=\(wifiSt.lastSeq)")
         notifyWifiWaiters(wifiSt)
@@ -1799,6 +1948,12 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             appendLog("Char RX error (\(characteristic.uuid.uuidString.prefix(8))): \(error.localizedDescription)")
+            return
+        }
+        if characteristic.uuid == GeotagProtocol.authCharUUID {
+            if let data = characteristic.value {
+                handleAuthStatus(data, peripheral: peripheral)
+            }
             return
         }
         if characteristic.uuid == GeotagProtocol.wifiCtrlCharUUID {

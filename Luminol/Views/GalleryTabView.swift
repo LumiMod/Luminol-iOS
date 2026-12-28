@@ -784,12 +784,9 @@ struct CameraWifiControlRows: View {
                 Button {
                     bleManager.enableCameraWifiAndConnect(reuseExisting: true)
                 } label: {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Text(lang.t("Connect to Camera Hotspot", "连接相机热点"))
-                            .font(.body.weight(.semibold))
-                        Spacer(minLength: 0)
-                    }
+                    Text(lang.t("Connect to Camera Hotspot", "连接相机热点"))
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -809,15 +806,9 @@ struct CameraWifiControlRows: View {
             Button {
                 bleManager.enableCameraWifiAndConnect()
             } label: {
-                HStack {
-                    Spacer(minLength: 0)
-                    Label(
-                        lang.t("Enable Camera Hotspot", "开启相机热点"),
-                        systemImage: "personalhotspot"
-                    )
+                Text(lang.t("Enable Camera Hotspot", "开启相机热点"))
                     .font(.body.weight(.semibold))
-                    Spacer(minLength: 0)
-                }
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)

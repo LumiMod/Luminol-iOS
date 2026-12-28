@@ -242,6 +242,46 @@ final class GeotagProtocolTests: XCTestCase {
         XCTAssertNil(GeotagProtocol.decodeCameraStatus(badProto))
     }
 
+    func testCameraAuthNormalizeAndCrossCheckVectors() throws {
+        XCTAssertEqual(CameraAuthStore.normalizeKey("7k9p-2m"), "7K9P2M")
+        XCTAssertEqual(CameraAuthStore.normalizeKey("o i l 2 3 4"), "011234")
+        XCTAssertNil(CameraAuthStore.normalizeKey("7K9P2"))
+        XCTAssertNil(CameraAuthStore.normalizeKey("7K9P2U"))
+
+        let kAuth = try XCTUnwrap(CameraAuthStore.deriveKAuth(key: "7K9P2M"))
+        XCTAssertEqual(
+            kAuth.map { String(format: "%02x", $0) }.joined(),
+            "d654cac49b2e80024ac35c2319fb645e657ba3fba46ba59309c415f05f3b0343"
+        )
+        let sn = Data(0x10..<0x20)
+        let cn = Data(0x20..<0x30)
+        let proof = CameraAuthStore.computeProof(kAuth: kAuth, xportID: CameraAuthStore.xportTCP, serverNonce: sn, clientNonce: cn)
+        XCTAssertEqual(
+            proof.map { String(format: "%02x", $0) }.joined(),
+            "cc12ec3fd352ed1236bc12f730006946f13bf12e8effa006670226a899581e09"
+        )
+
+        let blePkt = try XCTUnwrap(GeotagProtocol.encodeBLEAuthProof(clientNonce: cn, proof: proof))
+        XCTAssertEqual(blePkt.count, 50)
+        XCTAssertEqual(blePkt[0], 1)
+        XCTAssertEqual(blePkt[1], 1)
+        XCTAssertEqual(Data(blePkt[2..<18]), cn)
+        XCTAssertEqual(Data(blePkt[18..<50]), proof)
+
+        var chal = Data([0x01, 0x00, 0x0F, 0x00])
+        chal.append(sn)
+        let decoded = try XCTUnwrap(GeotagProtocol.decodeAuthStatus(chal))
+        XCTAssertEqual(decoded.status, .challenge)
+        XCTAssertEqual(decoded.retrySeconds, 15)
+        XCTAssertEqual(decoded.serverNonce, sn)
+    }
+
+    func testCameraAuthAsyncKDFMatchesSync() async throws {
+        let syncK = try XCTUnwrap(CameraAuthStore.deriveKAuth(key: "7K9P2M"))
+        let asyncK = await CameraAuthStore.deriveKAuthAsync(key: "7K9P2M")
+        XCTAssertEqual(asyncK, syncK)
+    }
+
     private func readU16LE(_ data: Data, _ offset: Int) -> UInt16 {
         UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
     }

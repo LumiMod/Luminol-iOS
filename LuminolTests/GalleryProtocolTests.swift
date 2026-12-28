@@ -32,12 +32,8 @@ final class GalleryProtocolTests: XCTestCase {
 
         let rep = GalleryProtocol.decodeDiscoveryReply(raw)
         XCTAssertNotNil(rep)
+        XCTAssertEqual(rep?.protoVersion, 1)
         XCTAssertEqual(rep?.tcpPort, 5588)
-        XCTAssertEqual(rep?.budpPort, 12345)
-        XCTAssertEqual(rep?.budpReady, true)
-        XCTAssertEqual(rep?.highSpeed, true)
-        XCTAssertEqual(rep?.sd1Count, 42)
-        XCTAssertEqual(rep?.sd2Count, 7)
         XCTAssertEqual(rep?.cameraName, "LUMIX DC-S5")
     }
 
@@ -57,7 +53,7 @@ final class GalleryProtocolTests: XCTestCase {
         }
 
         putU32(0, 100005) // SD2 obj_id
-        putU32(4, GalleryProtocol.ExifFlags([.valid, .hasGPS, .hasAlt, .hasLens, .hasPreview]).rawValue)
+        putU32(4, GalleryProtocol.ExifFlags([.valid, .hasGPS, .hasAlt, .hasLens, .hasPreview, .hasSoftware, .hasImageDesc]).rawValue)
         putU16(8, 6000)
         putU16(10, 4000)
         putU16(12, 6)
@@ -70,14 +66,18 @@ final class GalleryProtocolTests: XCTestCase {
         putU32(64, UInt32(bitPattern: Int32(356_762_000)))          // 35.6762 N
         putU32(68, UInt32(bitPattern: Int32(-1_396_503_000)))       // 139.6503 W
         putU32(72, UInt32(bitPattern: Int32(-4250)))                // -42.5 m
+        putU16(82, GalleryProtocol.exifSchemaVersion)
         putStr(92, "2026:12:23 14:30:05")
         putStr(112, "+08:00")
         putStr(120, "DC-S5")
         putStr(144, "LUMIX S 50/F1.8")
+        putStr(196, "Ver.2.9 | SPK:[Warm] Portra 400 / Cinema Teal (50%)")
+        putStr(260, "SpektraFilm | [Warm] Portra 400 -> Endura | CS:V-Log")
 
         let meta = GalleryProtocol.decodeExifInfo(raw)
         XCTAssertNotNil(meta)
         XCTAssertEqual(meta?.objID, 100005)
+        XCTAssertEqual(meta?.schemaVersion, Int(GalleryProtocol.exifSchemaVersion))
         XCTAssertEqual(meta?.width, 6000)
         XCTAssertEqual(meta?.height, 4000)
         XCTAssertEqual(meta?.shutterText, "1/1000s")
@@ -87,10 +87,141 @@ final class GalleryProtocolTests: XCTestCase {
         XCTAssertEqual(meta?.evBiasText, "-0.3 EV")
         XCTAssertEqual(meta?.cameraModel, "DC-S5")
         XCTAssertEqual(meta?.lensModel, "LUMIX S 50/F1.8")
+        XCTAssertEqual(meta?.software, "Ver.2.9 | SPK:[Warm] Portra 400 / Cinema Teal (50%)")
+        XCTAssertEqual(meta?.imageDescription, "SpektraFilm | [Warm] Portra 400 -> Endura | CS:V-Log")
+        XCTAssertEqual(
+            meta?.luminolStyle,
+            LuminolPhotoStyle(
+                filmSimulation: .init(recipe: "Warm", film: "Portra 400", printPaper: "Endura", details: "CS:V-Log"),
+                lut: .init(name: "Cinema Teal", strengthPercent: 50),
+                hdrGainMap: nil,
+                hasTimeStamp: false
+            )
+        )
         XCTAssertEqual(meta?.coordinate?.latitude ?? 0, 35.6762, accuracy: 1e-6)
         XCTAssertEqual(meta?.coordinate?.longitude ?? 0, -139.6503, accuracy: 1e-6)
         XCTAssertEqual(meta?.altitudeMeters ?? 0, -42.5, accuracy: 0.01)
         XCTAssertEqual(meta?.hasEmbeddedPreview, true)
+
+        // Fail closed on truncated legacy EXIF payloads (< 388 bytes)
+        XCTAssertNil(GalleryProtocol.decodeExifInfo(raw.prefix(260)))
+        XCTAssertNil(GalleryProtocol.decodeExifInfo(raw.prefix(196)))
+    }
+
+    func testExifSchemaVersionMergeAndLegacyJSONDecode() throws {
+        // Legacy cached JSON row without schemaVersion decodes with effectiveSchemaVersion == 0
+        let legacyJSON = Data("""
+            {"objID":7,"orientation":1,"hasEmbeddedPreview":false,"software":"Ver.2.9 | OldLUT"}
+            """.utf8)
+        let oldMeta = try JSONDecoder().decode(PhotoExifMetadata.self, from: legacyJSON)
+        XCTAssertNil(oldMeta.schemaVersion)
+        XCTAssertEqual(oldMeta.effectiveSchemaVersion, 0)
+
+        // Merging newer schema upgrades schemaVersion and refreshes software/imageDescription
+        let newer = PhotoExifMetadata(
+            objID: 7,
+            schemaVersion: PhotoExifMetadata.currentSchemaVersion,
+            software: "Ver.2.9 | SPK:Portra 400",
+            imageDescription: "SpektraFilm | Portra 400 -> Endura"
+        )
+        let merged = oldMeta.merged(with: newer)
+        XCTAssertEqual(merged.schemaVersion, PhotoExifMetadata.currentSchemaVersion)
+        XCTAssertEqual(merged.software, "Ver.2.9 | SPK:Portra 400")
+        XCTAssertEqual(merged.imageDescription, "SpektraFilm | Portra 400 -> Endura")
+
+        // Merging older schema into newer does NOT downgrade version or overwrite newer fields
+        let reversed = newer.merged(with: oldMeta)
+        XCTAssertEqual(reversed.schemaVersion, PhotoExifMetadata.currentSchemaVersion)
+        XCTAssertEqual(reversed.software, "Ver.2.9 | SPK:Portra 400")
+    }
+
+    func testLuminolStyleExifParsing() {
+        XCTAssertNil(LuminolPhotoStyle.parse(software: nil))
+        XCTAssertNil(LuminolPhotoStyle.parse(software: "Ver.2.9"))
+        XCTAssertNil(LuminolPhotoStyle.parse(software: "Adobe Photoshop Lightroom 13.0"))
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(software: "Ver.2.9 | SPK:Kodak Portra 400"),
+            LuminolPhotoStyle(
+                filmSimulation: .init(recipe: nil, film: "Kodak Portra 400"),
+                lut: nil, hdrGainMap: nil, hasTimeStamp: false
+            )
+        )
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(software: "Ver.2.9 | SPK:[Daily] Fuji Velvia 50"),
+            LuminolPhotoStyle(
+                filmSimulation: .init(recipe: "Daily", film: "Fuji Velvia 50"),
+                lut: nil, hdrGainMap: nil, hasTimeStamp: false
+            )
+        )
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(software: "Ver.2.9 | TealOrange"),
+            LuminolPhotoStyle(
+                filmSimulation: nil,
+                lut: .init(name: "TealOrange", strengthPercent: nil),
+                hdrGainMap: nil, hasTimeStamp: false
+            )
+        )
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(software: "Ver.2.9 | TealOrange (65%) | TimeStamp"),
+            LuminolPhotoStyle(
+                filmSimulation: nil,
+                lut: .init(name: "TealOrange", strengthPercent: 65),
+                hdrGainMap: nil, hasTimeStamp: true
+            )
+        )
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(software: "Ver.2.9 | TimeStamp"),
+            LuminolPhotoStyle(
+                filmSimulation: nil, lut: nil, hdrGainMap: nil, hasTimeStamp: true
+            )
+        )
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(software: "Ver.2.9 | SPK:[Warm] Portra 400 / FilmLook (80%) / HDR-GM +3.0EV"),
+            LuminolPhotoStyle(
+                filmSimulation: .init(recipe: "Warm", film: "Portra 400"),
+                lut: .init(name: "FilmLook", strengthPercent: 80),
+                hdrGainMap: "+3.0EV", hasTimeStamp: false
+            )
+        )
+
+        // SpektraFilm 0x010E ImageDescription standalone & scan mode
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(
+                software: "Ver.2.9",
+                imageDescription: "SpektraFilm | [Daily] Kodak Portra 400 -> Kodak Endura | CS:V-Log | EV+0.3 G1.00"
+            ),
+            LuminolPhotoStyle(
+                filmSimulation: .init(
+                    recipe: "Daily",
+                    film: "Kodak Portra 400",
+                    printPaper: "Kodak Endura",
+                    details: "CS:V-Log · EV+0.3 G1.00"
+                ),
+                lut: nil, hdrGainMap: nil, hasTimeStamp: false
+            )
+        )
+
+        XCTAssertEqual(
+            LuminolPhotoStyle.parse(
+                software: nil,
+                imageDescription: "SpektraFilm | Fuji Velvia 50 (Scan) | 35mm Sc10 Hal15"
+            ),
+            LuminolPhotoStyle(
+                filmSimulation: .init(
+                    recipe: nil,
+                    film: "Fuji Velvia 50",
+                    printPaper: "Scan",
+                    details: "35mm Sc10 Hal15"
+                ),
+                lut: nil, hdrGainMap: nil, hasTimeStamp: false
+            )
+        )
     }
 
     func testBUDPSackWindowReorderingAndCompletion() {

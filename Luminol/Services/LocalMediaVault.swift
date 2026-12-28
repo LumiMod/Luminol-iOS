@@ -3,6 +3,7 @@ import UIKit
 import Photos
 import ImageIO
 import AVFoundation
+import Synchronization
 
 /// Durable, non-LRU-evicted media storage rooted in `Application Support/LuminolLibrary/`.
 /// Explicitly excluded from iCloud device backups (`isExcludedFromBackup = true`).
@@ -225,6 +226,29 @@ final class LocalMediaVault: @unchecked Sendable {
                 if deliveryMode == .highQualityFormat && isDegraded { return }
                 resumed = true
                 cont.resume(returning: img)
+            }
+        }
+    }
+
+    func extractExifFromPhotos(localIdentifier: String, objID: UInt32) async -> PhotoExifMetadata? {
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let phAsset = assets.firstObject, phAsset.mediaType == .image else { return nil }
+        return await withCheckedContinuation { cont in
+            let opts = PHImageRequestOptions()
+            opts.deliveryMode = .highQualityFormat
+            opts.version = .current
+            opts.isNetworkAccessAllowed = false
+            opts.isSynchronous = false
+            let resumed = Atomic<Bool>(false)
+            PHImageManager.default().requestImageDataAndOrientation(for: phAsset, options: opts) { data, _, _, _ in
+                if resumed.exchange(true, ordering: .acquiringAndReleasing) { return }
+                guard let data else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: GalleryImageCache.extractExifFromImageData(data, objID: objID))
+                }
             }
         }
     }

@@ -31,6 +31,9 @@ struct PhotoInspectorSheet: View {
         NavigationStack {
             List {
                 exposureStripSection
+                if let style = metadata?.luminolStyle {
+                    luminolStyleSection(style)
+                }
                 locationMapSection
                 cameraAndLensSection
                 shootingDetailsSection
@@ -61,30 +64,26 @@ struct PhotoInspectorSheet: View {
             HStack(spacing: 8) {
                 metricTile(
                     title: lang.t("Focal", "焦距"),
-                    value: metadata?.focalText ?? "--",
-                    sub: metadata?.focalLength35MM.map { "\($0)mm eq" }
+                    value: metadata?.focalText ?? "--"
                 )
                 metricTile(
                     title: lang.t("Aperture", "光圈"),
-                    value: metadata?.apertureText ?? "--",
-                    sub: nil
+                    value: metadata?.apertureText ?? "--"
                 )
                 metricTile(
                     title: lang.t("Shutter", "快门"),
-                    value: metadata?.shutterText ?? "--",
-                    sub: nil
+                    value: metadata?.shutterText ?? "--"
                 )
                 metricTile(
                     title: "ISO",
-                    value: metadata?.iso.map { "\($0)" } ?? "--",
-                    sub: metadata?.evBiasText
+                    value: metadata?.iso.map { "\($0)" } ?? "--"
                 )
             }
             .listRowInsets(EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10))
         }
     }
 
-    private func metricTile(title: String, value: String, sub: String?) -> some View {
+    private func metricTile(title: String, value: String) -> some View {
         VStack(spacing: 4) {
             Text(title)
                 .font(.caption)
@@ -94,18 +93,75 @@ struct PhotoInspectorSheet: View {
                 .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            Text(sub ?? " ")
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .opacity(sub == nil ? 0 : 1)
         }
-        .frame(maxWidth: .infinity, minHeight: 64)
+        .frame(maxWidth: .infinity, minHeight: 54)
         .padding(.vertical, 8)
         .padding(.horizontal, 4)
         .background(Color(UIColor.tertiarySystemFill))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - Luminol Color & Style (from EXIF Software 0x0131)
+
+    private func luminolStyleSection(_ style: LuminolPhotoStyle) -> some View {
+        Section(lang.t("Luminol Color & Style", "Luminol 色彩风格")) {
+            if let film = style.filmSimulation {
+                if !film.film.isEmpty {
+                    LabeledContent(lang.t("Film Simulation", "胶片模拟")) {
+                        Text(film.film)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                if let recipe = film.recipe, !recipe.isEmpty {
+                    LabeledContent(lang.t("Film Recipe", "胶片配方")) {
+                        Text(recipe)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                if let printPaper = film.printPaper, !printPaper.isEmpty {
+                    LabeledContent(lang.t("Print / Scan", "相纸 / 扫描")) {
+                        Text(printPaper == "Scan" ? lang.t("Direct Film Scan", "底片直扫") : printPaper)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                if let details = film.details, !details.isEmpty {
+                    LabeledContent(lang.t("Parameters", "胶片参数")) {
+                        Text(details)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+            }
+            if let lut = style.lut {
+                LabeledContent(lang.t("Real-Time LUT", "实时 LUT")) {
+                    Text(lut.strengthPercent.map { "\(lut.name) (\($0)%)" } ?? lut.name)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+            if let hdr = style.hdrGainMap {
+                LabeledContent("HDR Gain Map") {
+                    Text(hdr)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if style.hasTimeStamp {
+                LabeledContent(lang.t("Date Stamp", "日期水印")) {
+                    Text(lang.t("Enabled", "已开启"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     // MARK: - GPS Location & Native SwiftUI Map
@@ -275,17 +331,17 @@ struct PhotoInspectorSheet: View {
 
     private var shootingDetailsSection: some View {
         Section(lang.t("Shooting Parameters", "拍摄设置")) {
-            if let prog = metadata?.programLabel(in: lang) {
-                LabeledContent(lang.t("Exposure Mode", "曝光模式")) {
-                    Text(prog)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
             if let ev = metadata?.evBiasText {
                 LabeledContent(lang.t("Exposure Bias", "曝光补偿")) {
                     Text(ev)
                         .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let prog = metadata?.programLabel(in: lang) {
+                LabeledContent(lang.t("Exposure Mode", "曝光模式")) {
+                    Text(prog)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }

@@ -181,29 +181,39 @@ final class BUDPReceiver: @unchecked Sendable {
         return v
     }
 
-    /// Send 3x synthetic final SACKs (`base = 0xFFFFFFFF`) across the active and pipelined chunk IDs
-    /// without mutating `cancelFlag`, allowing preemption of a stale CPU3 `s5netd` BUDP TX slot in < 2 ms.
-    func sendCancelSACKs(xferID: UInt32, cameraHost: String, cameraBUDPPort: UInt16) {
+    /// Send 3x synthetic final SACKs (`base = 0xFFFFFFFF`) strictly bounded to `[xferID, maxXferID]`
+    /// (at most 3 consecutive IDs) without mutating `cancelFlag`, so CPU3 `s5netd` releases a stale
+    /// BUDP TX slot without ever poisoning future transfer IDs!
+    func sendCancelSACKs(xferID: UInt32, maxXferID: UInt32? = nil, cameraHost: String, cameraBUDPPort: UInt16) {
         guard currentFD() >= 0, xferID != 0, cameraBUDPPort != 0,
               let dst = Self.makeAddr(host: cameraHost, port: cameraBUDPPort) else { return }
-        let sack0 = GalleryProtocol.encodeBUDPSACK(xferID: xferID, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
-        let sack1 = GalleryProtocol.encodeBUDPSACK(xferID: xferID &+ 1, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
-        let sack2 = GalleryProtocol.encodeBUDPSACK(xferID: xferID &+ 2, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
+        let span: UInt32
+        if let maxXferID, maxXferID >= xferID {
+            span = min(UInt32(2), maxXferID - xferID)
+        } else {
+            span = 0
+        }
+        let sacks = (0...span).map { off in
+            GalleryProtocol.encodeBUDPSACK(xferID: xferID &+ off, base: 0xFFFF_FFFF, mask: Array(repeating: 0, count: 8))
+        }
         for _ in 0..<3 {
-            sendRaw(sack0, to: dst)
-            sendRaw(sack1, to: dst)
-            sendRaw(sack2, to: dst)
+            for sack in sacks {
+                sendRaw(sack, to: dst)
+            }
         }
     }
 
-    /// Signal active `receiveBlock` to abort immediately and send 3x synthetic final SACKs
-    /// (`base = 0xFFFFFFFF`) so DC-S5 CPU3 `s5netd` frees its BUDP TX slot in < 2 ms!
-    func cancelActive(xferID: UInt32, cameraHost: String, cameraBUDPPort: UInt16) {
+    /// Signal active `receiveBlock` to abort immediately and (only when `xferID != 0`) send 3x
+    /// synthetic final SACKs bounded to `[xferID, maxXferID]` so DC-S5 CPU3 `s5netd` frees its
+    /// BUDP TX slot in < 2 ms without poisoning subsequent transfers.
+    func cancelActive(xferID: UInt32, maxXferID: UInt32? = nil, cameraHost: String, cameraBUDPPort: UInt16) {
         cancelLock.lock()
         cancelFlag = true
         cancelLock.unlock()
 
-        sendCancelSACKs(xferID: xferID, cameraHost: cameraHost, cameraBUDPPort: cameraBUDPPort)
+        if xferID != 0 {
+            sendCancelSACKs(xferID: xferID, maxXferID: maxXferID, cameraHost: cameraHost, cameraBUDPPort: cameraBUDPPort)
+        }
     }
 
     /// Warm ARP & iOS local network route with a 4-byte UDP punch packet.
@@ -570,12 +580,7 @@ final class BUDPReceiver: @unchecked Sendable {
                         let cam = DiscoveredGalleryCamera(
                             host: host,
                             tcpPort: rep.tcpPort,
-                            budpPort: rep.budpPort,
-                            name: rep.cameraName.isEmpty ? "LUMIX DC-S5" : rep.cameraName,
-                            sd1Count: Int(rep.sd1Count),
-                            sd2Count: Int(rep.sd2Count),
-                            budpReady: rep.budpReady,
-                            highSpeed: rep.highSpeed
+                            name: rep.cameraName.isEmpty ? "LUMIX DC-S5" : rep.cameraName
                         )
                         found[cam.id] = cam
                     }

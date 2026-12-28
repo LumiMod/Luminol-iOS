@@ -576,8 +576,22 @@ final class GalleryImageCache: @unchecked Sendable {
     /// Extract full EXIF + GPS metadata directly from downloaded JPEG bytes via iOS `ImageIO`.
     static func extractExifFromImageData(_ data: Data, objID: UInt32) -> PhotoExifMetadata? {
         autoreleasepool {
-            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-                  let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            return extractExif(fromSource: src, objID: objID)
+        }
+    }
+
+    /// Extract full EXIF + GPS metadata directly from a local file URL (header-only, no pixel decode).
+    static func extractExif(fromFileURL url: URL, objID: UInt32) -> PhotoExifMetadata? {
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            return extractExif(fromSource: src, objID: objID)
+        }
+    }
+
+    private static func extractExif(fromSource src: CGImageSource, objID: UInt32) -> PhotoExifMetadata? {
+        autoreleasepool {
+            guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
                 return nil
             }
 
@@ -588,6 +602,10 @@ final class GalleryImageCache: @unchecked Sendable {
             let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
             let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
             let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any]
+            let software = (tiff?[kCGImagePropertyTIFFSoftware] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let imageDesc = (tiff?[kCGImagePropertyTIFFImageDescription] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
 
             var expNum: UInt32? = nil
             var expDen: UInt32? = nil
@@ -622,6 +640,7 @@ final class GalleryImageCache: @unchecked Sendable {
 
             return PhotoExifMetadata(
                 objID: objID,
+                schemaVersion: PhotoExifMetadata.currentSchemaVersion,
                 width: width,
                 height: height,
                 orientation: orientation,
@@ -642,6 +661,8 @@ final class GalleryImageCache: @unchecked Sendable {
                 offsetTime: exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String,
                 cameraModel: tiff?[kCGImagePropertyTIFFModel] as? String,
                 lensModel: exif?[kCGImagePropertyExifLensModel] as? String,
+                software: (software?.isEmpty == false) ? software : nil,
+                imageDescription: (imageDesc?.isEmpty == false) ? imageDesc : nil,
                 coordinate: coord,
                 altitudeMeters: altM,
                 hasEmbeddedPreview: false

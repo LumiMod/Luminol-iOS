@@ -13,7 +13,8 @@ enum GalleryProtocol {
     static let discMagic: UInt32  = 0x444C_474C // "LGLD" LE
     static let frameHeaderSize = 12
     static let listEntryWireSize = 48
-    static let exifWireSize = 196
+    static let exifWireSize = 388
+    static let exifSchemaVersion: UInt16 = UInt16(PhotoExifMetadata.currentSchemaVersion)
     static let discReplySize = 48
     static let thumbBatchMax = 24
 
@@ -138,8 +139,10 @@ enum GalleryProtocol {
         static let hasGPS     = ExifFlags(rawValue: 1 << 1)
         static let hasAlt     = ExifFlags(rawValue: 1 << 2)
         static let hasLens    = ExifFlags(rawValue: 1 << 3)
-        static let hasPreview = ExifFlags(rawValue: 1 << 4)
-        static let hasGPSTime = ExifFlags(rawValue: 1 << 5)
+        static let hasPreview  = ExifFlags(rawValue: 1 << 4)
+        static let hasGPSTime  = ExifFlags(rawValue: 1 << 5)
+        static let hasSoftware  = ExifFlags(rawValue: 1 << 6)
+        static let hasImageDesc = ExifFlags(rawValue: 1 << 7)
     }
 
     struct Frame: Equatable {
@@ -202,14 +205,7 @@ enum GalleryProtocol {
     struct DiscoveryReply: Equatable {
         let protoVersion: UInt16
         let tcpPort: UInt16
-        let budpPort: UInt16
-        let flags: UInt16
-        let sd1Count: UInt32
-        let sd2Count: UInt32
         let cameraName: String
-
-        var budpReady: Bool { (flags & 1) != 0 && budpPort != 0 }
-        var highSpeed: Bool { (flags & 2) != 0 }
     }
 
     // MARK: - Frame Encode / Decode
@@ -253,10 +249,6 @@ enum GalleryProtocol {
         return DiscoveryReply(
             protoVersion: readU16LE(data, at: 4),
             tcpPort: readU16LE(data, at: 6),
-            budpPort: readU16LE(data, at: 8),
-            flags: readU16LE(data, at: 10),
-            sd1Count: readU32LE(data, at: 12),
-            sd2Count: readU32LE(data, at: 16),
             cameraName: readCString(data, at: 20, maxLen: 28)
         )
     }
@@ -524,11 +516,14 @@ enum GalleryProtocol {
         let lat1e7 = Int32(bitPattern: readU32LE(data, at: 64))
         let lon1e7 = Int32(bitPattern: readU32LE(data, at: 68))
         let altCm = Int32(bitPattern: readU32LE(data, at: 72))
+        let wireSchemaVer = Int(readU16LE(data, at: 82))
 
         let dateTaken = readCString(data, at: 92, maxLen: 20)
         let offsetTime = readCString(data, at: 112, maxLen: 8)
         let cameraModel = readCString(data, at: 120, maxLen: 24)
         let lensModel = readCString(data, at: 144, maxLen: 52)
+        let software = readCString(data, at: 196, maxLen: 64)
+        let imageDesc = readCString(data, at: 260, maxLen: 128)
 
         var coord: CLLocationCoordinate2D? = nil
         if flags.contains(.hasGPS) {
@@ -542,6 +537,7 @@ enum GalleryProtocol {
 
         return PhotoExifMetadata(
             objID: objID,
+            schemaVersion: wireSchemaVer > 0 ? wireSchemaVer : nil,
             width: width > 0 ? width : nil,
             height: height > 0 ? height : nil,
             orientation: orientation > 0 ? orientation : 1,
@@ -561,6 +557,8 @@ enum GalleryProtocol {
             offsetTime: offsetTime.isEmpty ? nil : offsetTime,
             cameraModel: cameraModel.isEmpty ? nil : cameraModel,
             lensModel: lensModel.isEmpty ? nil : lensModel,
+            software: software.isEmpty ? nil : software,
+            imageDescription: imageDesc.isEmpty ? nil : imageDesc,
             coordinate: coord,
             altitudeMeters: altMeters,
             hasEmbeddedPreview: flags.contains(.hasPreview)
