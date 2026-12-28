@@ -189,9 +189,6 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        if let newest = locations.last {
-            lastRawLocation = newest
-        }
         // Pick the newest location that passes accuracy and freshness filters.
         for loc in locations.reversed() {
             let age = abs(loc.timestamp.timeIntervalSinceNow)

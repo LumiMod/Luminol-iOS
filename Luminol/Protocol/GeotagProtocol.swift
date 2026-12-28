@@ -365,9 +365,6 @@ final class CameraAuthStore: ObservableObject {
         func cancel() { resume(nil) }
     }
 
-    @Published var pendingPrompt: PromptRequest?
-    private var promptWaiters: [CheckedContinuation<String?, Never>] = []
-
     private init() {}
 
     static func normalizeKey(_ raw: String) -> String? {
@@ -518,6 +515,35 @@ final class CameraAuthStore: ObservableObject {
         _ = SecItemDelete(query as CFDictionary)
     }
 
+    enum PromptChannel: Equatable {
+        case ble
+        case tcp
+    }
+
+    private struct PromptWaiter {
+        let channel: PromptChannel?
+        let cont: CheckedContinuation<String?, Never>
+    }
+
+    @Published var pendingPrompt: PromptRequest?
+    private var promptWaiters: [PromptWaiter] = []
+
+    @MainActor
+    func cancelPendingPrompt(channel: PromptChannel? = nil) {
+        if let channel {
+            let matching = promptWaiters.filter { $0.channel == channel }
+            guard !matching.isEmpty else { return }
+            promptWaiters.removeAll { $0.channel == channel }
+            for w in matching { w.cont.resume(returning: nil) }
+            if promptWaiters.isEmpty {
+                pendingPrompt = nil
+            }
+            return
+        }
+        guard let cur = pendingPrompt else { return }
+        resolvePrompt(id: cur.id, value: nil)
+    }
+
     @MainActor
     private func resolvePrompt(id: UUID, value: String?) {
         guard pendingPrompt?.id == id else { return }
@@ -525,14 +551,14 @@ final class CameraAuthStore: ObservableObject {
         let waiters = promptWaiters
         promptWaiters.removeAll()
         for w in waiters {
-            w.resume(returning: value)
+            w.cont.resume(returning: value)
         }
     }
 
     @MainActor
-    func requestKey(cameraName: String, reason: PromptReason) async -> String? {
+    func requestKey(cameraName: String, reason: PromptReason, channel: PromptChannel? = nil) async -> String? {
         return await withCheckedContinuation { cont in
-            promptWaiters.append(cont)
+            promptWaiters.append(PromptWaiter(channel: channel, cont: cont))
             if let existing = pendingPrompt {
                 let shouldUpgrade: Bool
                 switch (existing.reason, reason) {

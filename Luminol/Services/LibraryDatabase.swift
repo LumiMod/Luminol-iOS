@@ -109,7 +109,7 @@ final class LibraryDatabase: @unchecked Sendable {
                 }
             }
             if hasManualRank {
-                exec("""
+                let ok = exec("""
                     BEGIN IMMEDIATE;
                     CREATE TABLE collection_items_v2 (
                         collection_id TEXT NOT NULL,
@@ -127,6 +127,9 @@ final class LibraryDatabase: @unchecked Sendable {
                     PRAGMA user_version = 2;
                     COMMIT;
                 """)
+                if !ok {
+                    exec("ROLLBACK;")
+                }
             } else {
                 exec("PRAGMA user_version = 2;")
             }
@@ -736,14 +739,19 @@ final class LibraryDatabase: @unchecked Sendable {
                     let jpgSz = UInt64(max(0, sqlite3_column_int64(stmt, 6)))
                     let rawSz = UInt64(max(0, sqlite3_column_int64(stmt, 7)))
                     existingHashes.insert(h)
-                    if st == CameraPresenceStatus.presentOnCamera.rawValue {
+                    if st == CameraPresenceStatus.presentOnCamera.rawValue ||
+                       st == CameraPresenceStatus.offline.rawValue {
+                        // Treat both live and last-session offline rows as belonging to the previous
+                        // camera session so deletions/card-swaps while disconnected are detected.
                         prevSlotPresent[slot, default: []].insert(h)
                     }
+                    let uDir = dir.uppercased()
+                    let uStem = stem.uppercased()
                     if jpgSz > 0 {
-                        prevByJpgKey["\(dir)|\(stem)|\(wc)|J:\(jpgSz)", default: []].append(h)
+                        prevByJpgKey["\(uDir)|\(uStem)|\(wc)|J:\(jpgSz)", default: []].append(h)
                     }
                     if rawSz > 0 {
-                        prevByRawKey["\(dir)|\(stem)|\(wc)|R:\(rawSz)", default: []].append(h)
+                        prevByRawKey["\(uDir)|\(uStem)|\(wc)|R:\(rawSz)", default: []].append(h)
                     }
                 }
             }
@@ -793,13 +801,13 @@ final class LibraryDatabase: @unchecked Sendable {
                     // Check unambiguous sidecar match (e.g. RAW or JPG deleted on camera from a RAW+JPG pair)
                     var matchOld: String? = nil
                     if it.jpgSize > 0 {
-                        let k = "\(it.dirName)|\(it.stem)|\(it.captureWallClock)|J:\(it.jpgSize)"
+                        let k = "\(it.dirName.uppercased())|\(it.stem.uppercased())|\(it.captureWallClock)|J:\(it.jpgSize)"
                         if let cands = prevByJpgKey[k], cands.count == 1, seenLiveByHash[cands[0]] == nil, !migratedOldHashes.contains(cands[0]) {
                             matchOld = cands[0]
                         }
                     }
                     if matchOld == nil && it.rawSize > 0 {
-                        let k = "\(it.dirName)|\(it.stem)|\(it.captureWallClock)|R:\(it.rawSize)"
+                        let k = "\(it.dirName.uppercased())|\(it.stem.uppercased())|\(it.captureWallClock)|R:\(it.rawSize)"
                         if let cands = prevByRawKey[k], cands.count == 1, seenLiveByHash[cands[0]] == nil, !migratedOldHashes.contains(cands[0]) {
                             matchOld = cands[0]
                         }
@@ -985,6 +993,16 @@ final class LibraryDatabase: @unchecked Sendable {
             withStmt("UPDATE assets SET camera_status = ? WHERE camera_status = ?;") { stmt in
                 sqlite3_bind_int(stmt, 1, Int32(CameraPresenceStatus.offline.rawValue))
                 sqlite3_bind_int(stmt, 2, Int32(CameraPresenceStatus.presentOnCamera.rawValue))
+                sqlite3_step(stmt)
+            }
+        }
+    }
+
+    func resetDownloadingToQueued() {
+        queue.sync {
+            withStmt("UPDATE assets SET vault_copy_state = ? WHERE vault_copy_state = ?;") { stmt in
+                sqlite3_bind_int(stmt, 1, Int32(LocalCopyState.queued.rawValue))
+                sqlite3_bind_int(stmt, 2, Int32(LocalCopyState.downloading.rawValue))
                 sqlite3_step(stmt)
             }
         }

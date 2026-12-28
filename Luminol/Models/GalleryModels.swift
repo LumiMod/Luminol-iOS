@@ -426,7 +426,7 @@ struct PhotoExifMetadata: Codable, Equatable {
 
     var dimensionsText: String? {
         guard let w = width, let h = height, w > 0, h > 0 else { return nil }
-        let mp = Double(w * h) / 1_000_000.0
+        let mp = (Double(w) * Double(h)) / 1_000_000.0
         return String(format: "%d × %d (%.1f MP)", w, h, mp)
     }
 

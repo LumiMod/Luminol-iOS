@@ -335,6 +335,8 @@ final class GalleryStore: ObservableObject {
         activeBackgroundCopyHash = nil
         backgroundCopyProgress = 0
         backgroundCopyFailures.removeAll()
+        db.resetDownloadingToQueued()
+        CameraAuthStore.shared.cancelPendingPrompt(channel: .tcp)
         thumbFlushTask?.cancel()
         thumbFlushTask = nil
         pendingThumbHashes.removeAll()
@@ -737,7 +739,8 @@ final class GalleryStore: ObservableObject {
                     let displayName = camKey ?? trimmed
                     guard let entered = await CameraAuthStore.shared.requestKey(
                         cameraName: displayName,
-                        reason: promptReason
+                        reason: promptReason,
+                        channel: .tcp
                     ) else {
                         // User cancelled: stop auto-discovery from spamming the prompt sheet.
                         userManuallyDisconnected = true
@@ -789,7 +792,9 @@ final class GalleryStore: ObservableObject {
             return true
         } catch {
             guard connectGeneration == gen else { return false }
-            connectionState = .failed(error.localizedDescription)
+            let msg = error.localizedDescription
+            connectionState = .failed(msg)
+            showBanner(msg)
             return false
         }
     }
@@ -1678,12 +1683,11 @@ final class GalleryStore: ObservableObject {
         guard client.isConnected,
               let ref = liveRef(for: h),
               !isDownloading, !isDeletingFromCamera, !isPreparingShareFile else {
-            styleMetaRefreshedHashes.insert(h)
             return
         }
-        styleMetaRefreshedHashes.insert(h)
         do {
             let meta = try await client.fetchMetadata(objID: ref.objID)
+            styleMetaRefreshedHashes.insert(h)
             let merged = metadataByKey[h]?.merged(with: meta) ?? meta
             metadataByKey[h] = merged
             db.upsertAssetMetadata(assetHash: h, exif: merged)
@@ -2040,7 +2044,7 @@ final class GalleryStore: ObservableObject {
         case data(Data, fileName: String)
     }
 
-    private func addPrimaryResource(_ source: PhotoLibraryPrimarySource, isVideo: Bool, to req: PHAssetCreationRequest) {
+    private nonisolated func addPrimaryResource(_ source: PhotoLibraryPrimarySource, isVideo: Bool, to req: PHAssetCreationRequest) {
         let opts = PHAssetResourceCreationOptions()
         opts.shouldMoveFile = false
         switch source {
@@ -2340,6 +2344,7 @@ final class GalleryStore: ObservableObject {
         backgroundCopyTask = nil
         activeBackgroundCopyHash = nil
         backgroundCopyProgress = 0
+        db.resetDownloadingToQueued()
         if isFetchingThumbBatch || streamingKey != nil || isPrefetchingPreview {
             client.cancelActiveTransfer()
             streamingKey = nil
@@ -2491,7 +2496,10 @@ final class GalleryStore: ObservableObject {
     // MARK: - Share Preparation (Offline Vault / Photos / Cache / Online Camera)
 
     func prepareShareFile(for asset: LibraryAsset) async -> URL? {
-        guard !isDeletingFromCamera else { return nil }
+        guard !isDeletingFromCamera, !isPreparingShareFile else { return nil }
+        isPreparingShareFile = true
+        var keepShareFlag = false
+        defer { if !keepShareFlag { isPreparingShareFile = false } }
         let h = asset.assetHash
         let shareName = asset.mediaType.isVideo
             ? asset.primaryFileName
@@ -2546,6 +2554,7 @@ final class GalleryStore: ObservableObject {
 
         // 4. Online camera stream (P2-15: coordinate with active transfers & liveSyncTask)
         guard client.isConnected, !isDownloading, !isDeletingFromCamera, let ref = liveRef(for: h) else { return nil }
+        keepShareFlag = true
         isPreparingShareFile = true
         if isFetchingThumbBatch || streamingKey != nil || isPrefetchingPreview || activeBackgroundCopyHash != nil {
             client.cancelActiveTransfer()

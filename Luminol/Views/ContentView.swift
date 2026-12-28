@@ -96,7 +96,7 @@ private struct CameraPairingKeySheet: View {
                         if cleanedCount > 0 && normalized == nil {
                             Text(
                                 cleanedCount == CameraAuthStore.keyLength
-                                    ? lang.t("Contains unsupported character (use 0-9, A-Z except I/L/O/U).",
+                                    ? lang.t("Contains unsupported character (use 0-9, A-Z except U).",
                                              "包含不支持的字符（请使用 0-9 及不含 U 的字母）。")
                                     : lang.t("\(cleanedCount)/6 characters", "已输入 \(cleanedCount)/6 位")
                             )

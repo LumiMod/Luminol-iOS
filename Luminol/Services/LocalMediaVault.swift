@@ -35,6 +35,12 @@ final class LocalMediaVault: @unchecked Sendable {
         var rv = URLResourceValues()
         rv.isExcludedFromBackup = true
         try? mutable.setResourceValues(rv)
+        // Reclaim any orphaned temp files left behind by an unclean process termination.
+        if let files = try? FileManager.default.contentsOfDirectory(at: originalsDir, includingPropertiesForKeys: nil) {
+            for url in files where url.pathExtension.lowercased() == "tmp" {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     // MARK: - Persistent Streamed Thumbnails (Two-Tier: Low-Res .jpg -> HD _hd.heic)
@@ -192,10 +198,9 @@ final class LocalMediaVault: @unchecked Sendable {
                 opts.version = .current
                 opts.isNetworkAccessAllowed = true
                 opts.isSynchronous = false
-                var resumed = false
+                let resumed = Atomic<Bool>(false)
                 PHImageManager.default().requestImageDataAndOrientation(for: phAsset, options: opts) { data, _, _, _ in
-                    if resumed { return }
-                    resumed = true
+                    guard !resumed.exchange(true, ordering: .acquiringAndReleasing) else { return }
                     guard let data else {
                         cont.resume(returning: nil)
                         return
@@ -214,17 +219,17 @@ final class LocalMediaVault: @unchecked Sendable {
             opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = true
             opts.isSynchronous = false
-            var resumed = false
+            let resumed = Atomic<Bool>(false)
             PHImageManager.default().requestImage(
                 for: phAsset,
                 targetSize: targetSize,
                 contentMode: .aspectFit,
                 options: opts
             ) { img, info in
-                if resumed { return }
                 let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if deliveryMode == .highQualityFormat && isDegraded { return }
-                resumed = true
+                let isTerminal = (info?[PHImageCancelledKey] as? Bool) == true || info?[PHImageErrorKey] != nil
+                if deliveryMode == .highQualityFormat && isDegraded && !isTerminal { return }
+                guard !resumed.exchange(true, ordering: .acquiringAndReleasing) else { return }
                 cont.resume(returning: img)
             }
         }

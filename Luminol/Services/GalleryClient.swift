@@ -287,7 +287,7 @@ final class GalleryClient: @unchecked Sendable {
                 }
                 all.append(contentsOf: parsed.items)
                 start += UInt32(parsed.items.count)
-                if parsed.items.isEmpty || start >= parsed.total { break }
+                if parsed.items.isEmpty || start >= parsed.total || all.count >= 16_384 { break }
             }
             return all
         }
@@ -784,6 +784,7 @@ final class GalleryClient: @unchecked Sendable {
                     }
                     throw GalleryClientError.socketIO(errno)
                 }
+                if n == 0 { throw GalleryClientError.notConnected }
                 sent += n
             }
         }
@@ -1081,7 +1082,12 @@ final class GalleryClient: @unchecked Sendable {
                     sent += n
                 } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                     let remSec = deadline - CFAbsoluteTimeGetCurrent()
-                    guard remSec > 0 else { throw GalleryClientError.timeout }
+                    guard remSec > 0 else {
+                        if sent > 0 {
+                            throw GalleryClientError.socketIO(ETIMEDOUT)
+                        }
+                        throw GalleryClientError.timeout
+                    }
                     let remMs = Int32(max(1.0, remSec * 1000.0))
                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
                     let pr = Darwin.poll(&pfd, 1, min(remMs, 200))

@@ -156,7 +156,7 @@ struct CollectionDetailView: View {
         )
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: store.catalogVersion) {
-            let valid = Set(displayAssets.map(\.assetHash))
+            let valid = Set(currentAssets.map(\.assetHash))
             if !selectedHashes.isEmpty {
                 selectedHashes.formIntersection(valid)
             }
@@ -173,8 +173,8 @@ struct CollectionDetailView: View {
                             isSelecting = false
                             selectedHashes.removeAll()
                         }
-                        if !displayAssets.isEmpty {
-                            let allHashes = Set(displayAssets.map(\.assetHash))
+                        if !currentAssets.isEmpty {
+                            let allHashes = Set(currentAssets.map(\.assetHash))
                             let allPicked = !allHashes.isEmpty && allHashes.isSubset(of: selectedHashes)
                             Button(allPicked ? lang.t("None", "全不选") : lang.t("All", "全选")) {
                                 if allPicked {
@@ -209,7 +209,7 @@ struct CollectionDetailView: View {
                     Menu {
                         BatchSelectionMenuContent(
                             store: store,
-                            selectedAssets: selectedAssets,
+                            selectedAssets: currentSelected,
                             lang: lang,
                             removalCollectionID: collection?.id,
                             onAddToCollection: { showAddToCollection = true },
@@ -222,8 +222,8 @@ struct CollectionDetailView: View {
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
-                    .disabled(selectedAssets.isEmpty)
-                } else if !displayAssets.isEmpty {
+                    .disabled(currentSelected.isEmpty)
+                } else if !currentAssets.isEmpty {
                     Button(lang.t("Select", "选择")) {
                         isSelecting = true
                     }

@@ -288,7 +288,16 @@ final class BUDPReceiver: @unchecked Sendable {
             out.withUnsafeMutableBytes { outRaw in
                 guard let outPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 while drained < 64 && !win.isComplete {
-                    let nr = Darwin.recv(curFD, &pktBuf, pktBuf.count, 0)
+                    var from = sockaddr_in()
+                    var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let nr: Int = pktBuf.withUnsafeMutableBytes { bufRaw in
+                        guard let dstPtr = bufRaw.baseAddress else { return -1 }
+                        return withUnsafeMutablePointer(to: &from) { fromPtr in
+                            fromPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                                Darwin.recvfrom(curFD, dstPtr, bufRaw.count, 0, saPtr, &fromLen)
+                            }
+                        }
+                    }
                     if nr < 0 {
                         let e = errno
                         if e != EAGAIN && e != EWOULDBLOCK && e != EINTR {
@@ -296,8 +305,10 @@ final class BUDPReceiver: @unchecked Sendable {
                         }
                         break
                     }
-                    if nr == 0 { break }
                     drained += 1
+                    guard from.sin_addr.s_addr == dst.sin_addr.s_addr,
+                          from.sin_port == dst.sin_port else { continue }
+                    if nr == 0 { break }
                     guard nr > hdrSz else { continue }
 
                     let rxXid = UInt32(pktBuf[0]) | (UInt32(pktBuf[1]) << 8)
@@ -310,18 +321,18 @@ final class BUDPReceiver: @unchecked Sendable {
                         | (UInt32(pktBuf[10]) << 16) | (UInt32(pktBuf[11]) << 24))
                     let expLen = win.expectedPayloadLen(for: seq)
                     guard expLen > 0, dlen == expLen, nr >= hdrSz + dlen else { continue }
+                    guard seq >= win.base && (seq - win.base) < UInt32(GalleryProtocol.BUDP.windowPackets) else { continue }
 
                     let off = Int(seq) * paySz
-                    if off + dlen <= expectedLen {
-                        pktBuf.withUnsafeBytes { pRaw in
-                            if let src = pRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
-                                memcpy(outPtr + off, src + hdrSz, dlen)
-                            }
+                    guard off <= expectedLen - dlen else { continue }
+                    guard win.markReceived(seq: seq) else { continue }
+                    pktBuf.withUnsafeBytes { pRaw in
+                        if let src = pRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            memcpy(outPtr + off, src + hdrSz, dlen)
                         }
-                        _ = win.markReceived(seq: seq)
-                        sinceSack += 1
-                        lastIO = CFAbsoluteTimeGetCurrent()
                     }
+                    sinceSack += 1
+                    lastIO = CFAbsoluteTimeGetCurrent()
                 }
             }
 
@@ -576,7 +587,9 @@ final class BUDPReceiver: @unchecked Sendable {
                     if localIPs.contains(host) { continue }
 
                     let data = Data(buf[0..<nr])
-                    if let rep = GalleryProtocol.decodeDiscoveryReply(data) {
+                    if let rep = GalleryProtocol.decodeDiscoveryReply(data),
+                       rep.protoVersion == 1,
+                       rep.tcpPort != 0 {
                         let cam = DiscoveredGalleryCamera(
                             host: host,
                             tcpPort: rep.tcpPort,

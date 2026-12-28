@@ -434,7 +434,7 @@ final class GalleryImageCache: @unchecked Sendable {
             ]
             if let isoHeic = hdrCIContext.heifRepresentation(
                 of: scaledSDR,
-                format: .RGBA8,
+                format: .RGBX8,
                 colorSpace: sdrCS,
                 options: encodeOpts
             ), !isoHeic.isEmpty, hasHDRGainMap(in: isoHeic) {
@@ -609,13 +609,15 @@ final class GalleryImageCache: @unchecked Sendable {
 
             var expNum: UInt32? = nil
             var expDen: UInt32? = nil
-            if let expTime = exif?[kCGImagePropertyExifExposureTime] as? Double, expTime > 0 {
+            if let expTime = exif?[kCGImagePropertyExifExposureTime] as? Double, expTime.isFinite, expTime > 0 {
                 if expTime >= 1.0 {
-                    expNum = UInt32((expTime * 10.0).rounded())
+                    let scaled = (expTime * 10.0).rounded()
+                    expNum = UInt32(min(Double(UInt32.max), max(1.0, scaled)))
                     expDen = 10
                 } else {
                     expNum = 1
-                    expDen = UInt32(max(1.0, (1.0 / expTime).rounded()))
+                    let inv = (1.0 / expTime).rounded()
+                    expDen = UInt32(min(Double(UInt32.max), max(1.0, inv)))
                 }
             }
 
@@ -623,16 +625,17 @@ final class GalleryImageCache: @unchecked Sendable {
             var altM: Double? = nil
             if let gps {
                 if let lat = gps[kCGImagePropertyGPSLatitude] as? Double,
-                   let lon = gps[kCGImagePropertyGPSLongitude] as? Double {
+                   let lon = gps[kCGImagePropertyGPSLongitude] as? Double,
+                   lat.isFinite, lon.isFinite {
                     let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String) ?? "N"
                     let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String) ?? "E"
                     let sLat = latRef.uppercased() == "S" ? -abs(lat) : abs(lat)
                     let sLon = lonRef.uppercased() == "W" ? -abs(lon) : abs(lon)
-                    if !(sLat == 0 && sLon == 0) {
+                    if abs(sLat) <= 90.0 && abs(sLon) <= 180.0 && !(sLat == 0 && sLon == 0) {
                         coord = CLLocationCoordinate2D(latitude: sLat, longitude: sLon)
                     }
                 }
-                if let alt = gps[kCGImagePropertyGPSAltitude] as? Double {
+                if let alt = gps[kCGImagePropertyGPSAltitude] as? Double, alt.isFinite {
                     let altRef = (gps[kCGImagePropertyGPSAltitudeRef] as? Int) ?? 0
                     altM = altRef == 1 ? -abs(alt) : abs(alt)
                 }
