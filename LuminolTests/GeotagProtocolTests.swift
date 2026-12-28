@@ -140,6 +140,148 @@ final class GeotagProtocolTests: XCTestCase {
         XCTAssertEqual(GeotagProtocol.camStatusCharUUID.uuidString, "7C4E0004-5A3B-4D9E-9F1A-6C8D2B4E0001")
     }
 
+    func testEncodeWifiCommandMatchesCameraWireFormat() {
+        let pkt = GeotagProtocol.encodeWifiCommand(
+            op: .startAP5G,
+            flags: [.highSpeed],
+            seq: 7
+        )
+        XCTAssertEqual(pkt, Data([0x01, 0x01, 0x01, 0x07]))
+
+        let stopPkt = GeotagProtocol.encodeWifiCommand(
+            op: .stopWifi,
+            flags: [.stopGallery],
+            seq: 9
+        )
+        XCTAssertEqual(stopPkt, Data([0x01, 0x03, 0x02, 0x09]))
+    }
+
+    func testDecodeWifiStatusAPReadyWithCreds() throws {
+        let ssid = Array("Luminol-S5-1A2B".utf8)
+        let psk = Array("ABCDEFGHJK".utf8)
+        var raw = Data([
+            0x01,                   // proto
+            0x02,                   // AP_READY
+            0x0F,                   // loaded | running | highSpeed | apOwned
+            0x05,                   // 5 GHz
+            36,                     // channel 36
+            0x00,                   // err_code = none
+            0x07,                   // last_seq
+            UInt8(ssid.count),      // ssid_len = 15
+            192, 168, 54, 1,        // ipv4_be (192.168.54.1)
+            0xD4, 0x15,             // tcp_port = 5588 (LE)
+            UInt8(psk.count),       // psk_len = 10
+            0x00                    // reserved
+        ])
+        raw.append(contentsOf: ssid)
+        raw.append(contentsOf: psk)
+
+        let st = try XCTUnwrap(GeotagProtocol.decodeWifiStatus(raw))
+        XCTAssertEqual(st.protoVersion, 1)
+        XCTAssertEqual(st.state, .apReady)
+        XCTAssertTrue(st.flags.contains(.galiosLoaded))
+        XCTAssertTrue(st.flags.contains(.galiosRunning))
+        XCTAssertTrue(st.flags.contains(.highSpeed))
+        XCTAssertTrue(st.flags.contains(.apOwned))
+        XCTAssertEqual(st.bandGHz, 5)
+        XCTAssertEqual(st.channel, 36)
+        XCTAssertEqual(st.errCode, .none)
+        XCTAssertEqual(st.lastSeq, 7)
+        XCTAssertEqual(st.ipAddress, "192.168.54.1")
+        XCTAssertEqual(st.tcpPort, 5588)
+        XCTAssertEqual(st.ssid, "Luminol-S5-1A2B")
+        XCTAssertEqual(st.psk, "ABCDEFGHJK")
+        XCTAssertFalse(st.isTruncated)
+
+        // Verify withRedactedPSK scrubs PSK while preserving SSID and state
+        let redacted = st.withRedactedPSK
+        XCTAssertEqual(redacted.ssid, "Luminol-S5-1A2B")
+        XCTAssertEqual(redacted.psk, "")
+        XCTAssertEqual(redacted.state, .apReady)
+
+        // Verify non-zero startIndex Data slice decoding
+        var prefixed = Data([0xFF, 0xEE, 0xDD])
+        prefixed.append(raw)
+        let sliced = try XCTUnwrap(GeotagProtocol.decodeWifiStatus(prefixed.dropFirst(3)))
+        XCTAssertEqual(sliced, st)
+    }
+
+    func testDecodeWifiStatusTruncatedMTUAndInvalidProto() throws {
+        // 20-byte truncated notification (23B default BLE MTU) -> flags isTruncated = true without crashing
+        let trunc = Data([
+            0x01, 0x02, 0x03, 0x05, 36, 0x00, 0x04, 15,
+            192, 168, 54, 1, 0xD4, 0x15, 10, 0x00,
+            0x4C, 0x75, 0x6D, 0x69
+        ])
+        let st = try XCTUnwrap(GeotagProtocol.decodeWifiStatus(trunc))
+        XCTAssertTrue(st.isTruncated)
+        XCTAssertEqual(st.ssid, "Lumi")
+        XCTAssertEqual(st.psk, "")
+
+        // Wrong protocol version or too short -> nil
+        var badProto = trunc
+        badProto[0] = 0x02
+        XCTAssertNil(GeotagProtocol.decodeWifiStatus(badProto))
+        XCTAssertNil(GeotagProtocol.decodeWifiStatus(Data([0x01, 0x00, 0x00])))
+    }
+
+    func testDecodeCameraStatusHandlesNonZeroStartIndexAndRejectsBadProto() throws {
+        let padded = Data([0xAA, 0xBB, 0x01, 0x05, 0x01, 0x05, 0x2A, 0x00, 0x03, 0x00])
+        let slice = padded[2..<10]
+        XCTAssertEqual(slice.startIndex, 2)
+        let st = try XCTUnwrap(GeotagProtocol.decodeCameraStatus(slice))
+        XCTAssertEqual(st.protoVersion, 1)
+        XCTAssertTrue(st.flags.contains(.hasFix))
+        XCTAssertTrue(st.flags.contains(.lowPowerActive))
+        XCTAssertEqual(st.command, .needFix)
+        XCTAssertEqual(st.fixAgeSeconds, 10)
+        XCTAssertEqual(st.gpsRxCount, 42)
+        XCTAssertEqual(st.clkSyncCount, 3)
+
+        let badProto = Data([0x02, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00])
+        XCTAssertNil(GeotagProtocol.decodeCameraStatus(badProto))
+    }
+
+    func testCameraAuthNormalizeAndCrossCheckVectors() throws {
+        XCTAssertEqual(CameraAuthStore.normalizeKey("7k9p-2m"), "7K9P2M")
+        XCTAssertEqual(CameraAuthStore.normalizeKey("o i l 2 3 4"), "011234")
+        XCTAssertNil(CameraAuthStore.normalizeKey("7K9P2"))
+        XCTAssertNil(CameraAuthStore.normalizeKey("7K9P2U"))
+
+        let kAuth = try XCTUnwrap(CameraAuthStore.deriveKAuth(key: "7K9P2M"))
+        XCTAssertEqual(
+            kAuth.map { String(format: "%02x", $0) }.joined(),
+            "d654cac49b2e80024ac35c2319fb645e657ba3fba46ba59309c415f05f3b0343"
+        )
+        let sn = Data(0x10..<0x20)
+        let cn = Data(0x20..<0x30)
+        let proof = CameraAuthStore.computeProof(kAuth: kAuth, xportID: CameraAuthStore.xportTCP, serverNonce: sn, clientNonce: cn)
+        XCTAssertEqual(
+            proof.map { String(format: "%02x", $0) }.joined(),
+            "cc12ec3fd352ed1236bc12f730006946f13bf12e8effa006670226a899581e09"
+        )
+
+        let blePkt = try XCTUnwrap(GeotagProtocol.encodeBLEAuthProof(clientNonce: cn, proof: proof))
+        XCTAssertEqual(blePkt.count, 50)
+        XCTAssertEqual(blePkt[0], 1)
+        XCTAssertEqual(blePkt[1], 1)
+        XCTAssertEqual(Data(blePkt[2..<18]), cn)
+        XCTAssertEqual(Data(blePkt[18..<50]), proof)
+
+        var chal = Data([0x01, 0x00, 0x0F, 0x00])
+        chal.append(sn)
+        let decoded = try XCTUnwrap(GeotagProtocol.decodeAuthStatus(chal))
+        XCTAssertEqual(decoded.status, .challenge)
+        XCTAssertEqual(decoded.retrySeconds, 15)
+        XCTAssertEqual(decoded.serverNonce, sn)
+    }
+
+    func testCameraAuthAsyncKDFMatchesSync() async throws {
+        let syncK = try XCTUnwrap(CameraAuthStore.deriveKAuth(key: "7K9P2M"))
+        let asyncK = await CameraAuthStore.deriveKAuthAsync(key: "7K9P2M")
+        XCTAssertEqual(asyncK, syncK)
+    }
+
     private func readU16LE(_ data: Data, _ offset: Int) -> UInt16 {
         UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
     }

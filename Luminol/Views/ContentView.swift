@@ -4,6 +4,7 @@ import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
+    @ObservedObject private var authStore = CameraAuthStore.shared
 
     private var lang: AppLanguage { manager.appLanguage }
 
@@ -14,12 +15,126 @@ struct ContentView: View {
                     Label(lang.t("Sync", "同步"), systemImage: "antenna.radiowaves.left.and.right")
                 }
 
+            GalleryTabView()
+                .tabItem {
+                    Label(lang.t("Gallery", "相册"), systemImage: "photo.on.rectangle.angled")
+                }
+
             SettingsTabView()
                 .tabItem {
                     Label(lang.t("Settings", "设置"), systemImage: "gearshape")
                 }
         }
         .environment(\.locale, lang.locale)
+        .sheet(item: $authStore.pendingPrompt) { prompt in
+            CameraPairingKeySheet(prompt: prompt, lang: lang)
+        }
+    }
+}
+
+private struct CameraPairingKeySheet: View {
+    let prompt: CameraAuthStore.PromptRequest
+    let lang: AppLanguage
+    @State private var input = ""
+    @FocusState private var isFieldFocused: Bool
+
+    private var normalized: String? {
+        CameraAuthStore.normalizeKey(input)
+    }
+
+    private var isLocked: Bool {
+        if case .locked = prompt.reason { return true }
+        return false
+    }
+
+    private var cleanedCount: Int {
+        input.filter { !($0 == " " || $0 == "-" || $0 == "\t" || $0 == "\n" || $0 == "\r") }.count
+    }
+
+    private var messageText: String {
+        switch prompt.reason {
+        case .initial:
+            return lang.t("Enter the 6-character Pairing Key shown on the camera menu (Network → Security → Pairing Key).",
+                          "请输入相机菜单（网络 → 安全 → 配对密钥）显示的 6 位配对密钥。")
+        case .wrongKey:
+            return lang.t("Pairing key rejected. Check the 6-character key on the camera menu (Network → Security → Pairing Key).",
+                          "配对密钥不正确，请在相机菜单（网络 → 安全 → 配对密钥）查看 6 位密钥。")
+        case .locked(let sec):
+            return lang.t("Too many failed attempts. Please wait \(sec)s before trying again.",
+                          "配对失败次数过多，请等待 \(sec) 秒后重试。")
+        }
+    }
+
+    private var isWarning: Bool {
+        switch prompt.reason {
+        case .initial: return false
+        case .wrongKey, .locked: return true
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(messageText)
+                        .font(.subheadline)
+                        .foregroundStyle(isWarning ? .red : .secondary)
+
+                    if !isLocked {
+                        TextField("XXXXXX", text: $input)
+                            .font(.title2.monospaced().bold())
+                            .keyboardType(.asciiCapable)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.center)
+                            .focused($isFieldFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                if let norm = normalized { prompt.submit(norm) }
+                            }
+
+                        if cleanedCount > 0 && normalized == nil {
+                            Text(
+                                cleanedCount == CameraAuthStore.keyLength
+                                    ? lang.t("Contains unsupported character (use 0-9, A-Z except U).",
+                                             "包含不支持的字符（请使用 0-9 及不含 U 的字母）。")
+                                    : lang.t("\(cleanedCount)/6 characters", "已输入 \(cleanedCount)/6 位")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text(prompt.cameraName)
+                }
+            }
+            .navigationTitle(lang.t("Pairing Key", "配对密钥"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(lang.t("Cancel", "取消")) {
+                        prompt.cancel()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(lang.t("Confirm", "确认")) {
+                        if let norm = normalized { prompt.submit(norm) }
+                    }
+                    .disabled(isLocked || normalized == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .onAppear {
+            if !isLocked { isFieldFocused = true }
+        }
+        .onChange(of: prompt.id) { _, _ in
+            input = ""
+            if !isLocked { isFieldFocused = true }
+        }
+        .onDisappear {
+            prompt.cancel()
+        }
     }
 }
 
@@ -109,7 +224,7 @@ private struct SyncTabView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         if let st = manager.cameraStatus, st.flags.contains(.lowPowerActive) {
-                            Text(lang.t("ECO BLE", "省电蓝牙"))
+                            Text(lang.t("Power Saving", "省电模式"))
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -258,29 +373,33 @@ private struct SyncTabView: View {
                 LabeledContent(lang.t("Location", "当前坐标")) {
                     Text(formatCoordinates(loc.coordinate))
                         .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
                 LabeledContent(lang.t("Altitude / Accuracy", "海拔 / 精度")) {
                     let altText = (loc.verticalAccuracy >= 0) ? "\(Int(loc.altitude.rounded())) m" : "-- m"
                     Text("\(altText)  (±\(Int(loc.horizontalAccuracy.rounded())) m)")
                         .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
             } else {
-                LabeledContent(
-                    lang.t("Location", "当前坐标"),
-                    value: manager.phase.isConnected
-                        ? lang.t("Acquiring GPS...", "正在获取定位...")
-                        : lang.t("Idle (0% drain)", "已待机（零耗电）")
-                )
+                LabeledContent(lang.t("Location", "当前坐标")) {
+                    Text(manager.phase.isConnected
+                         ? lang.t("Acquiring GPS...", "正在获取定位...")
+                         : lang.t("Idle (0% drain)", "已待机（零耗电）"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if let st = manager.cameraStatus {
-                LabeledContent(lang.t("Camera EXIF", "相机 EXIF 定位")) {
+                LabeledContent(lang.t("Camera Location", "相机定位状态")) {
                     HStack(spacing: 6) {
                         Text(st.flags.contains(.hasFix) ? lang.t("Active", "有效") : lang.t("Empty", "空"))
+                            .font(.subheadline)
                             .foregroundStyle(st.flags.contains(.hasFix) ? .green : .secondary)
                         if let age = st.fixAgeSeconds {
                             Text("(\(age)s)")
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -430,7 +549,7 @@ private struct SyncTabView: View {
 
     private var debugLogSection: some View {
         Section {
-            HStack {
+            HStack(spacing: 10) {
                 Button {
                     UIPasteboard.general.string = manager.exportLogsText()
                     copiedBanner = true
@@ -443,7 +562,7 @@ private struct SyncTabView: View {
                         copiedBanner ? lang.t("Copied!", "已复制！") : lang.t("Copy Debug Dump", "复制完整调试日志"),
                         systemImage: copiedBanner ? "checkmark" : "doc.on.doc"
                     )
-                    .font(.caption)
+                    .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -454,7 +573,7 @@ private struct SyncTabView: View {
                     manager.clearLogs()
                 } label: {
                     Text(lang.t("Clear", "清空"))
-                        .font(.caption)
+                        .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -526,7 +645,11 @@ private struct SyncTabView: View {
 
 private struct SettingsTabView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
+    @ObservedObject private var galleryStore = GalleryStore.shared
     @State private var showForgetConfirm = false
+    @State private var showClearCacheConfirm = false
+    @State private var showClearThumbsConfirm = false
+    @State private var showDisableThumbsConfirm = false
     @State private var copiedBanner = false
     @State private var copyResetWork: DispatchWorkItem?
 
@@ -536,12 +659,63 @@ private struct SettingsTabView: View {
         NavigationStack {
             List {
                 cameraPermissionsSection
+                cameraWifiTransferSection
+                galleryCollectionsSection
+                galleryCacheSection
                 appearanceLanguageSection
                 developerSection
                 aboutSection
             }
             .listStyle(.insetGrouped)
             .navigationTitle(lang.t("Settings", "设置"))
+            .onAppear {
+                galleryStore.refreshCacheSize()
+            }
+            .confirmationDialog(
+                lang.t("Clear temporary preview cache?", "清空临时预览缓存？"),
+                isPresented: $showClearCacheConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(lang.t("Clear Preview Cache", "清空临时预览缓存"), role: .destructive) {
+                    galleryStore.clearCache()
+                }
+                Button(lang.t("Cancel", "取消"), role: .cancel) {}
+            } message: {
+                Text(lang.t(
+                    "Only temporary full-screen previews are cleared. Saved thumbnails, Favorites, Collections, and downloaded photos stay untouched.",
+                    "仅清除临时大图预览缓存，已保留的缩略图、收藏集和已下载原图不会被删除。"
+                ))
+            }
+            .confirmationDialog(
+                lang.t("Clear camera browsing thumbnails?", "清除已缓存的相机缩略图？"),
+                isPresented: $showClearThumbsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(lang.t("Clear Browsing Thumbnails", "清除浏览缩略图"), role: .destructive) {
+                    galleryStore.clearCameraOnlyPersistentThumbnails()
+                }
+                Button(lang.t("Cancel", "取消"), role: .cancel) {}
+            } message: {
+                Text(lang.t(
+                    "Thumbnails for Favorites, Collections, and downloaded photos are kept.",
+                    "个人收藏、收藏集及已下载照片的缩略图仍会保留。"
+                ))
+            }
+            .confirmationDialog(
+                lang.t("Also clear existing browsing thumbnails?", "同时清除已有浏览缩略图？"),
+                isPresented: $showDisableThumbsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(lang.t("Clear Existing Thumbnails", "清除已有缩略图"), role: .destructive) {
+                    galleryStore.clearCameraOnlyPersistentThumbnails()
+                }
+                Button(lang.t("Keep Existing Only", "保留现有缩略图"), role: .cancel) {}
+            } message: {
+                Text(lang.t(
+                    "New camera thumbnails will no longer be saved to disk. Favorites and downloaded photos remain intact.",
+                    "之后不再持久保存新的浏览缩略图；收藏集与已下载照片不受影响。"
+                ))
+            }
             .confirmationDialog(
                 lang.t("Forget saved camera?", "忘记已保存的相机？"),
                 isPresented: $showForgetConfirm,
@@ -564,12 +738,14 @@ private struct SettingsTabView: View {
         Section(lang.t("Camera & Permissions", "相机与权限")) {
             LabeledContent(lang.t("Saved Camera", "已保存相机")) {
                 Text(manager.savedCameraName ?? lang.t("None", "无"))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
             LabeledContent(lang.t("Location Permission", "定位权限")) {
                 HStack(spacing: 8) {
                     Text(LocationSyncService.authLabel(manager.locationAuth, in: lang))
+                        .font(.subheadline)
                         .foregroundStyle(manager.locationAuth == .authorizedAlways ? .green : .orange)
                     if manager.locationAuth != .authorizedAlways {
                         Button(
@@ -580,7 +756,7 @@ private struct SettingsTabView: View {
                             manager.requestLocationPermission()
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -589,9 +765,120 @@ private struct SettingsTabView: View {
                 Button(role: .destructive) {
                     showForgetConfirm = true
                 } label: {
-                    Label(lang.t("Forget Saved Camera", "忘记已保存相机"), systemImage: "trash")
+                    Text(lang.t("Forget Saved Camera", "忘记已保存相机"))
                 }
             }
+        }
+    }
+
+    private var cameraWifiTransferSection: some View {
+        Section {
+            Toggle(lang.t("5 GHz Camera Hotspot", "使用 5G 相机热点"), isOn: $manager.prefer5GHzHotspot)
+            Toggle(
+                lang.t("High-Speed Wireless Transfer", "高速无线传输"),
+                isOn: Binding(
+                    get: { galleryStore.preferHighSpeed },
+                    set: { galleryStore.setHighSpeedMode($0) }
+                )
+            )
+        } header: {
+            Text(lang.t("Camera Wi-Fi & Transfer", "相机热点与传输"))
+        } footer: {
+            Text(lang.t(
+                "5 GHz is enabled by default for faster photo transfers. Turn it off to use 2.4 GHz if your environment has interference (applies on next hotspot start). High-speed transfer accelerates preview loading and downloads.",
+                "默认开启 5G 相机热点以获得更快的传输速率；如遇环境干扰可关闭改用 2.4G（下次开启热点生效）。高速无线传输可提升预览加载与原图下载速度。"
+            ))
+        }
+    }
+
+    private var galleryCollectionsSection: some View {
+        Section {
+            Toggle(lang.t("Auto-Copy on Favorite", "收藏时自动拷贝副本"), isOn: $galleryStore.autoCopyOnFavorite)
+            if galleryStore.autoCopyOnFavorite {
+                Picker(lang.t("Auto-Copy Format", "自动拷贝格式"), selection: $galleryStore.autoCopyPreferRAW) {
+                    Text(lang.t("JPEG (Recommended)", "JPEG（推荐）")).tag(false)
+                    Text(lang.t("RAW (.RW2)", "RAW (.RW2)")).tag(true)
+                }
+            }
+        } header: {
+            Text(lang.t("Collections", "收藏集"))
+        } footer: {
+            Text(lang.t(
+                "Un-downloaded photos added to Favorites or Collections are automatically copied inside Luminol for offline viewing. Only tapping Download saves to Apple Photos.",
+                "将未下载的照片加入收藏或收藏集时，会自动拷贝一份保存在 App 内供离线回看；只有点击「下载」才会存入系统相册。"
+            ))
+        }
+    }
+
+    private var galleryCacheSection: some View {
+        Section {
+            Toggle(
+                lang.t("Keep Streamed Thumbnails", "保留已浏览缩略图"),
+                isOn: Binding(
+                    get: { galleryStore.keepStreamedThumbnails },
+                    set: { newVal in
+                        galleryStore.keepStreamedThumbnails = newVal
+                        if !newVal && galleryStore.storageBreakdown.persistentThumbsBytes > 0 {
+                            showDisableThumbsConfirm = true
+                        }
+                    }
+                )
+            )
+
+            if galleryStore.keepStreamedThumbnails {
+                Toggle(
+                    lang.t("Save HD Thumbnails (1080p HEIC)", "保存高清缩略图（1080p HEIC）"),
+                    isOn: $galleryStore.saveHDThumbnails
+                )
+            }
+
+            LabeledContent(lang.t("Saved Thumbnails", "已保留缩略图")) {
+                Text(formatByteCount64(galleryStore.storageBreakdown.persistentThumbsBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent(lang.t("In-App Collection Copies", "收藏集本地副本")) {
+                Text(formatByteCount64(galleryStore.storageBreakdown.vaultOriginalsBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent(lang.t("Temporary Preview Cache", "临时预览缓存")) {
+                Text(formatByteCount64(galleryStore.storageBreakdown.ephemeralCacheBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            if galleryStore.storageBreakdown.orphanedDeletedThumbCount > 0 {
+                Button(role: .destructive) {
+                    galleryStore.cleanOrphanedDeletedThumbnails()
+                } label: {
+                    Text(lang.t(
+                        "Clean Deleted-Camera Thumbnails (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))",
+                        "清理已删相机孤立缩略图 (\(galleryStore.storageBreakdown.orphanedDeletedThumbCount))"
+                    ))
+                }
+            }
+
+            Button(role: .destructive) {
+                showClearCacheConfirm = true
+            } label: {
+                Text(lang.t("Clear Temporary Previews", "清空临时预览缓存"))
+            }
+            .disabled(galleryStore.storageBreakdown.ephemeralCacheBytes == 0)
+
+            Button(role: .destructive) {
+                showClearThumbsConfirm = true
+            } label: {
+                Text(lang.t("Clear Browsing Thumbnails", "清除浏览缩略图"))
+            }
+            .disabled(galleryStore.storageBreakdown.persistentThumbsBytes == 0)
+        } header: {
+            Text(lang.t("Gallery Storage & Cache", "相册存储与缓存"))
+        } footer: {
+            Text(lang.t(
+                "Low-res thumbnails load first for instant browsing. When HD Thumbnails (1080p HEIC) is on, viewed or saved photos replace low-res thumbnails with 1620×1080 HEIC (~170 MB per 1,000 photos) without auto-eviction.",
+                "浏览时先快速加载低清缩略图；开启「高清缩略图（1080p HEIC）」后，已查看或已保存的照片会自动替换为 1620×1080 HEIC（约 170 MB / 1000 张）并长期保留不自动删除。"
+            ))
         }
     }
 
@@ -618,9 +905,8 @@ private struct SettingsTabView: View {
                     copyResetWork = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
                 } label: {
-                    Label(
-                        copiedBanner ? lang.t("Copied Debug Dump!", "已复制调试日志！") : lang.t("Copy Debug Dump", "复制完整调试日志"),
-                        systemImage: copiedBanner ? "checkmark" : "doc.on.doc"
+                    Text(
+                        copiedBanner ? lang.t("Copied Debug Dump!", "已复制调试日志！") : lang.t("Copy Debug Dump", "复制完整调试日志")
                     )
                 }
             }
@@ -637,8 +923,16 @@ private struct SettingsTabView: View {
     private var aboutSection: some View {
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         return Section(lang.t("About", "关于")) {
-            LabeledContent(lang.t("Version", "版本"), value: appVer)
-            LabeledContent(lang.t("Protocol", "协议"), value: "BLE GATT v1 · DC-S5")
+            LabeledContent(lang.t("Version", "版本")) {
+                Text(appVer)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent(lang.t("Camera", "支持机型")) {
+                Text("LUMIX DC-S5 / S5D")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -678,8 +972,8 @@ private struct CameraScannerSheet: View {
                                 Text(lang.t("Searching for Luminol-S5...", "正在搜索 Luminol-S5..."))
                                     .font(.subheadline)
                                 Text(lang.t(
-                                    "Enable Luminol → GPS Sync on your DC-S5.",
-                                    "请在 DC-S5 的 Luminol 菜单中开启「GPS同步」。"
+                                    "Enable Luminol → Location Sync on your DC-S5.",
+                                    "请在 DC-S5 的 Luminol 菜单中开启「蓝牙定位」。"
                                 ))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)

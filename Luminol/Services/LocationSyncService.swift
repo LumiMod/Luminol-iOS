@@ -19,8 +19,6 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
     var onDebugLog: ((String) -> Void)?
 
     private(set) var isRunning = false
-    private(set) var lastValidLocation: CLLocation?
-    private(set) var lastRawLocation: CLLocation?
     private(set) var filteredCount: Int = 0
     private var currentMode: SyncPowerMode = .eco
     private var filterBoostWorkItem: DispatchWorkItem?
@@ -153,14 +151,7 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
     }
 
     static func authLabel(_ st: CLAuthorizationStatus) -> String {
-        switch st {
-        case .notDetermined:      return "Not Determined"
-        case .restricted:         return "Restricted"
-        case .denied:             return "Denied"
-        case .authorizedAlways:   return "Always"
-        case .authorizedWhenInUse:return "When In Use"
-        @unknown default:         return "Unknown(\(st.rawValue))"
-        }
+        authLabel(st, in: .en)
     }
 
     static func authLabel(_ st: CLAuthorizationStatus, in lang: AppLanguage) -> String {
@@ -198,9 +189,6 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        if let newest = locations.last {
-            lastRawLocation = newest
-        }
         // Pick the newest location that passes accuracy and freshness filters.
         for loc in locations.reversed() {
             let age = abs(loc.timestamp.timeIntervalSinceNow)
@@ -221,7 +209,6 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
                 onRawSample?(loc, false, "null_island")
                 continue
             }
-            lastValidLocation = loc
             if filterBoostWorkItem != nil {
                 filterBoostWorkItem?.cancel()
                 filterBoostWorkItem = nil

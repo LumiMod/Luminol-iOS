@@ -8,13 +8,7 @@ enum SyncPowerMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .eco:      return "Eco"
-        case .balanced: return "Balanced"
-        case .track:    return "High Freq"
-        }
-    }
+    var title: String { title(in: .en) }
 
     func title(in lang: AppLanguage) -> String {
         switch self {
@@ -24,13 +18,7 @@ enum SyncPowerMode: String, CaseIterable, Identifiable {
         }
     }
 
-    var subtitle: String {
-        switch self {
-        case .eco:      return "25 m · ≥10 s · 10 m acc"
-        case .balanced: return "10 m · ≥5 s · 10 m acc"
-        case .track:    return "5 m · ≥3 s · Best GPS"
-        }
-    }
+    var subtitle: String { subtitle(in: .en) }
 
     func subtitle(in lang: AppLanguage) -> String {
         switch self {
@@ -85,18 +73,7 @@ enum ConnectionPhase: Equatable {
     case discovering
     case connected
 
-    var label: String {
-        switch self {
-        case .bluetoothUnavailable(let reason): return reason
-        case .unpaired:         return "Not Paired"
-        case .disconnected:     return "Disconnected"
-        case .scanning:         return "Scanning..."
-        case .waitingForCamera: return "Waiting for Camera"
-        case .connecting:       return "Connecting..."
-        case .discovering:      return "Syncing Services..."
-        case .connected:        return "Connected"
-        }
-    }
+    var label: String { label(in: .en) }
 
     func label(in lang: AppLanguage) -> String {
         switch self {
